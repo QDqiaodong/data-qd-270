@@ -109,3 +109,91 @@ write-locked; releasing and retrying
 
 If `publish` raises, nothing is committed; adjust the pending groups or the
 lock, then retry with the exact same change dictionary.
+
+## Export registrations and key retirement
+
+`ExportingCatalogReader(path, max_keys=..., retained_limit=..., export_limit=...)`
+keeps everything `CatalogBatchReader` does and adds durable exports for a
+takeover process. `begin_export(start, stop)` snapshots every key in the
+half-open range `[start, stop)` together with the exact body incarnation
+published at that moment, and returns `(export_id, revision)`. The captured
+bodies are charged separately from `retained_bytes` and are shared between
+registrations that capture the same incarnation.
+
+`write_export(export_id, destination)` streams one ASCII-JSON object per line
+to a temporary file and atomically replaces `destination` only after the whole
+file is written, returning its lowercase hex SHA-256. The takeover process
+reads the complete file, then calls `confirm_export(export_id, sha256)`. After
+confirmation, `retire_exported(export_id, keys)` removes only keys that are
+still the exact captured incarnation, as one real publish.
+
+### Retrying after a file-write failure
+
+A full disk, a file-size limit, or a permission problem can interrupt
+`write_export`. Because the file is built in a sibling temporary file and
+moved with `os.replace` only on success, such a failure preserves whatever the
+destination held before (including "did not exist") and removes the partial
+temporary file. The registration is untouched, so the same export id and path
+can simply be retried:
+
+```python
+import os
+from pathlib import Path
+from batch_read import ExportingCatalogReader
+
+async def deliver_with_retry(reader, export_id, destination, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            return reader.write_export(export_id, destination)
+        except OSError as error:
+            # Destination and every .export-*.tmp file are already settled.
+            if attempt == attempts:
+                raise
+            print('delivery failed (%s); retrying %s' % (error, attempt))
+    raise RuntimeError('unreachable')
+
+
+async def main():
+    path = Path('catalog.sqlite')
+    reader = ExportingCatalogReader(
+        path, max_keys=4, retained_limit=64, export_limit=1 << 20
+    )
+    reader.publish({'west/a': b'aaa', 'west/b': b'bbbb'})
+    export_id, revision = reader.begin_export('west/', 'wet')
+
+    destination = Path('handover', 'west.dump')
+    digest = await deliver_with_retry(reader, export_id, destination)
+    # The takeover process reads the whole file and hands back this digest.
+    reader.confirm_export(export_id, digest)
+
+    revision, decisions = reader.retire_exported(
+        export_id, ['west/a', 'west/b']
+    )
+    print(revision, decisions)
+```
+
+The same retry applies to `retire_exported`: a SQLite error or a
+`RetentionFull` rollback commits nothing, so the identical request is safe to
+replay once the condition clears.
+
+### Why a confirmed body may not retire the current key
+
+Confirmation only proves the takeover process received the body captured at
+registration time; it does not freeze the live catalog. The source catalog
+keeps publishing, and retirement compares **incarnation identity**, not just
+bytes:
+
+- A key deleted and recreated, or changed and then changed back to the same
+  bytes, is a new incarnation. `retire_exported` reports it as `changed` and
+  leaves the current body in place, because the now-published body was never
+  part of the confirmed handover even though its bytes look identical.
+- A key that has since been deleted reports `absent`; a key the registration
+  never covered reports `not_covered`. Neither touches the catalog.
+- Only keys still holding the exact captured incarnation return `retired`, and
+  those deletions form a single publish that increments the revision once.
+
+Incarnation identities live in an append-only table whose ids are never
+reused, so these decisions stay correct after the coordinating process
+restarts. Registrations, delivery digests, and confirmed identities are all
+durable; only in-memory read groups start empty after a reopen.
+

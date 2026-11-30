@@ -2,11 +2,18 @@
 
 ``BatchReader`` batches independent single-key callers.  ``CatalogBatchReader``
 adds multi-key read groups that keep a consistent view while the same local
-catalog keeps accepting publishes.
+catalog keeps accepting publishes.  ``ExportingCatalogReader`` additionally
+registers durable key-range exports, streams them to takeover processes, and
+retires confirmed keys from the live catalog.
 """
 
 import asyncio
+import base64
+import hashlib
+import json
+import os
 import sqlite3
+import tempfile
 from collections import OrderedDict
 from contextlib import closing
 
@@ -16,11 +23,30 @@ MAX_PUBLISH_KEYS = 128
 MAX_BODY_BYTES = 64 * 1024
 MAX_CATALOG_KEYS = 4096
 MAX_RETAINED_BYTES = 8 * 1024 * 1024
+MAX_EXPORTS = 16
+MAX_EXPORT_BYTES = 256 * 1024 * 1024
+MAX_RETIRE_KEYS = 128
+_EXPORT_PAGE = 64
 _LOCK_TIMEOUT_SECONDS = 0.1
 
 
 class ReadFull(Exception):
-    """Raised when too many read groups are outstanding."""
+    """Raised when too many read groups or export registrations are outstanding."""
+
+
+class ExportFull(Exception):
+    """Raised when an export registration would exceed the byte budget."""
+
+    def __init__(self, required_bytes, limit):
+        self.required_bytes = required_bytes
+        self.limit = limit
+        super().__init__(
+            'export would retain %d bytes, limit is %d' % (required_bytes, limit)
+        )
+
+
+class ExportDigestMismatch(Exception):
+    """Raised when a confirmation digest does not match the delivered file."""
 
 
 class RetentionFull(Exception):
@@ -174,7 +200,7 @@ class CatalogBatchReader:
             )
             db.execute(
                 'CREATE TABLE IF NOT EXISTS _versions ('
-                'uid INTEGER PRIMARY KEY AUTOINCREMENT, '
+                'uid INTEGER PRIMARY KEY, '
                 'key TEXT NOT NULL, body BLOB NOT NULL, '
                 'start_rev INTEGER NOT NULL, end_rev INTEGER, '
                 'body_len INTEGER NOT NULL)'
@@ -182,6 +208,16 @@ class CatalogBatchReader:
             db.execute(
                 'CREATE INDEX IF NOT EXISTS _versions_key '
                 'ON _versions(key, end_rev)'
+            )
+            # Append-only incarnation identities.  Rows are never deleted and
+            # uids are never reused, so export registrations can tell a
+            # delete/recreate or change/restore cycle apart from the body
+            # captured at registration time, even across process restarts.
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _incarnations ('
+                'uid INTEGER PRIMARY KEY AUTOINCREMENT, '
+                'key TEXT NOT NULL, body BLOB NOT NULL, '
+                'body_len INTEGER NOT NULL)'
             )
             db.execute('BEGIN IMMEDIATE')
             row = db.execute(
@@ -197,24 +233,29 @@ class CatalogBatchReader:
             # A fresh process has no live groups; record or refresh a current
             # incarnation for every durable `objects` row.  Historical rows
             # are left alone so a reader still using this path is unaffected.
-            for key, body in db.execute('SELECT key, body FROM objects').fetchall():
-                current = db.execute(
-                    'SELECT uid, body FROM _versions '
-                    'WHERE key = ? AND end_rev IS NULL',
-                    (key,),
-                ).fetchone()
-                if current is not None and current[1] == body:
-                    continue
-                if current is not None:
-                    db.execute(
-                        'UPDATE _versions SET end_rev = ? WHERE uid = ?',
-                        (revision, current[0]),
-                    )
-                db.execute(
-                    'INSERT INTO _versions(key, body, start_rev, end_rev, body_len) '
-                    'VALUES(?, ?, ?, NULL, ?)',
-                    (key, body, revision, len(body)),
-                )
+            # Only keys are fetched, in bounded pages, and every body
+            # comparison or copy happens inside SQLite.
+            key_rows = db.execute(
+                'SELECT key FROM objects ORDER BY key'
+            ).fetchall()
+            all_keys = [key for (key,) in key_rows]
+            for offset in range(0, len(all_keys), _EXPORT_PAGE):
+                page = all_keys[offset:offset + _EXPORT_PAGE]
+                placeholders = ','.join('?' for _ in page)
+                mismatched = db.execute(
+                    'SELECT o.key, v.uid FROM objects o '
+                    'LEFT JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                    'WHERE o.key IN (%s) '
+                    'AND (v.uid IS NULL OR v.body != o.body)' % placeholders,
+                    tuple(page),
+                ).fetchall()
+                for key, uid in mismatched:
+                    if uid is not None:
+                        db.execute(
+                            'UPDATE _versions SET end_rev = ? WHERE uid = ?',
+                            (revision, uid),
+                        )
+                    self._mint_from_object(db, key, revision)
             db.execute('COMMIT')
             return revision
         except Exception:
@@ -302,13 +343,7 @@ class CatalogBatchReader:
                             'UPDATE _versions SET end_rev = ? WHERE uid = ?',
                             (self._revision, uid),
                         )
-                    cursor = db.execute(
-                        'INSERT INTO _versions'
-                        '(key, body, start_rev, end_rev, body_len) '
-                        'VALUES(?, ?, ?, NULL, ?)',
-                        (key, current[0], self._revision, len(current[0])),
-                    )
-                    uids[key] = cursor.lastrowid
+                    uids[key] = self._mint_incarnation(db, key, current[0])
                 db.execute('COMMIT')
             return {key: uids.get(key) for key in keys}
         finally:
@@ -415,6 +450,132 @@ class CatalogBatchReader:
         ).fetchall()
         return sum(body_len for _, body_len, end in rows if end is not None)
 
+    def _reclaim_ended(self, db, demanded):
+        """Drop superseded versions that no live read group still needs."""
+        if demanded:
+            placeholders = ','.join('?' for _ in demanded)
+            db.execute(
+                'DELETE FROM _versions WHERE end_rev IS NOT NULL '
+                'AND uid NOT IN (%s)' % placeholders,
+                tuple(demanded),
+            )
+        else:
+            db.execute('DELETE FROM _versions WHERE end_rev IS NOT NULL')
+
+    def _mint_incarnation(self, db, key, body, start_rev=None):
+        """Allocate an incarnation identity for a newly published body.
+
+        Databases that predate export support keep using auto-allocated
+        ``_versions`` uids; export-enabled databases additionally record an
+        append-only, never-reused identity in ``_incarnations`` and share the
+        same uid with ``_versions``.
+        """
+        if start_rev is None:
+            start_rev = self._revision
+        has_incarnations = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_incarnations'"
+        ).fetchone()
+        if has_incarnations is None:
+            cursor = db.execute(
+                'INSERT INTO _versions'
+                '(key, body, start_rev, end_rev, body_len) '
+                'VALUES(?, ?, ?, NULL, ?)',
+                (key, body, start_rev, len(body)),
+            )
+            return cursor.lastrowid
+        cursor = db.execute(
+            'INSERT INTO _incarnations(key, body, body_len) VALUES(?, ?, ?)',
+            (key, body, len(body)),
+        )
+        new_uid = cursor.lastrowid
+        # Keep the autoincrement high-water mark ahead of every uid ever
+        # issued, including ones whose `_versions` row was later reclaimed,
+        # so an incarnation uid can never be reused for another body.
+        watermark = db.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='_incarnations'"
+        ).fetchone()
+        if watermark is None or int(watermark[0]) < new_uid:
+            db.execute(
+                "INSERT OR REPLACE INTO sqlite_sequence(name, seq) "
+                "VALUES('_incarnations', ?)",
+                (new_uid,),
+            )
+        db.execute(
+            'INSERT INTO _versions'
+            '(uid, key, body, start_rev, end_rev, body_len) '
+            'VALUES(?, ?, ?, ?, NULL, ?)',
+            (new_uid, key, body, start_rev, len(body)),
+        )
+        return new_uid
+
+    def _mint_from_object(self, db, key, start_rev):
+        """Mint an incarnation using the body already stored in ``objects``.
+
+        The body moves only between SQLite tables in C space, so bulk repair
+        never has to materialize thousands of bodies inside Python.
+        """
+        has_incarnations = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_incarnations'"
+        ).fetchone()
+        if has_incarnations is None:
+            cursor = db.execute(
+                'INSERT INTO _versions'
+                '(key, body, start_rev, end_rev, body_len) '
+                'SELECT key, body, ?, NULL, length(body) FROM objects '
+                'WHERE key = ?',
+                (start_rev, key),
+            )
+            return cursor.lastrowid
+        cursor = db.execute(
+            'INSERT INTO _incarnations(key, body, body_len) '
+            'SELECT key, body, length(body) FROM objects WHERE key = ?',
+            (key,),
+        )
+        new_uid = cursor.lastrowid
+        watermark = db.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='_incarnations'"
+        ).fetchone()
+        if watermark is None or int(watermark[0]) < new_uid:
+            db.execute(
+                "INSERT OR REPLACE INTO sqlite_sequence(name, seq) "
+                "VALUES('_incarnations', ?)",
+                (new_uid,),
+            )
+        db.execute(
+            'INSERT INTO _versions'
+            '(uid, key, body, start_rev, end_rev, body_len) '
+            'SELECT ?, key, body, ?, NULL, length(body) FROM objects '
+            'WHERE key = ?',
+            (new_uid, start_rev, key),
+        )
+        return new_uid
+
+    def _repair_current(self, db, keys):
+        """Ensure each live key has a current, body-matching version row.
+
+        Keys are handled in small pages and BLOB comparison happens inside
+        SQLite, so a repair over the whole catalog stays bounded in memory.
+        """
+        if not keys:
+            return
+        for offset in range(0, len(keys), _EXPORT_PAGE):
+            page = keys[offset:offset + _EXPORT_PAGE]
+            placeholders = ','.join('?' for _ in page)
+            mismatched = db.execute(
+                'SELECT o.key, v.uid FROM objects o '
+                'LEFT JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                'WHERE o.key IN (%s) '
+                'AND (v.uid IS NULL OR v.body != o.body)' % placeholders,
+                tuple(page),
+            ).fetchall()
+            for key, uid in mismatched:
+                if uid is not None:
+                    db.execute(
+                        'UPDATE _versions SET end_rev = ? WHERE uid = ?',
+                        (self._revision, uid),
+                    )
+                self._mint_from_object(db, key, self._revision)
+
     @property
     def retained_bytes(self):
         self._require_active()
@@ -504,23 +665,10 @@ class CatalogBatchReader:
                         'INSERT OR REPLACE INTO objects VALUES(?, ?)',
                         (key, body),
                     )
-                    db.execute(
-                        'INSERT INTO _versions'
-                        '(key, body, start_rev, end_rev, body_len) '
-                        'VALUES(?, ?, ?, NULL, ?)',
-                        (key, body, new_revision, len(body)),
-                    )
+                    self._mint_incarnation(db, key, body, new_revision)
             # No future group can bind to a superseded incarnation, so any
             # ended version that no live group still needs can be reclaimed.
-            if demanded:
-                placeholders = ','.join('?' for _ in demanded)
-                db.execute(
-                    'DELETE FROM _versions WHERE end_rev IS NOT NULL '
-                    'AND uid NOT IN (%s)' % placeholders,
-                    tuple(demanded),
-                )
-            else:
-                db.execute('DELETE FROM _versions WHERE end_rev IS NOT NULL')
+            self._reclaim_ended(db, demanded)
             db.execute(
                 "UPDATE _catalog_meta SET value = ? WHERE name = 'revision'",
                 (new_revision,),
@@ -536,3 +684,519 @@ class CatalogBatchReader:
             db.close()
         self._revision = new_revision
         return new_revision
+
+
+class ExportingCatalogReader(CatalogBatchReader):
+    """Catalog reader with durable, takeover-process export registrations.
+
+    An export snapshots the bodies currently published in a key range.  Each
+    captured body is stored once per version incarnation (shared across
+    registrations that reference the same incarnation) and charged separately
+    from the read-group ``retained_bytes`` budget.  After the takeover process
+    confirms a delivered file, the captured keys become eligible for one-shot
+    retirement from the live catalog.
+    """
+
+    def __init__(self, path, *, max_keys, retained_limit, export_limit):
+        _reject_bool(export_limit, 'export_limit', 0, MAX_EXPORT_BYTES)
+        super().__init__(
+            path, max_keys=max_keys, retained_limit=retained_limit
+        )
+        self._export_limit = export_limit
+        self._open_export_tables()
+
+    def _open_export_tables(self):
+        db = self._connect()
+        try:
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _exports ('
+                'export_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, '
+                'confirmed INTEGER NOT NULL, last_digest TEXT)'
+            )
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _export_items ('
+                'export_id TEXT NOT NULL, key TEXT NOT NULL, '
+                'uid INTEGER NOT NULL, '
+                'PRIMARY KEY(export_id, key))'
+            )
+            db.execute(
+                'CREATE INDEX IF NOT EXISTS _export_items_key '
+                'ON _export_items(key)'
+            )
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _export_blobs ('
+                'uid INTEGER PRIMARY KEY, body BLOB NOT NULL, '
+                'body_len INTEGER NOT NULL, refcount INTEGER NOT NULL)'
+            )
+            db.execute('BEGIN IMMEDIATE')
+            # First-time export enablement on a database created by the older
+            # CatalogBatchReader: backfill every surviving version row into
+            # the append-only incarnation table under its existing uid so the
+            # identity shared by `_versions` stays stable.
+            if db.execute(
+                'SELECT COUNT(*) FROM _incarnations'
+            ).fetchone()[0] == 0:
+                db.execute(
+                    'INSERT INTO _incarnations(uid, key, body, body_len) '
+                    'SELECT uid, key, body, body_len FROM _versions'
+                )
+                # New allocations continue above every historical uid.
+                max_uid = db.execute(
+                    'SELECT COALESCE(MAX(uid), 0) FROM _incarnations'
+                ).fetchone()[0]
+                db.execute(
+                    "DELETE FROM sqlite_sequence WHERE name='_incarnations'"
+                )
+                db.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES('_incarnations', ?)",
+                    (max_uid,),
+                )
+            row = db.execute(
+                "SELECT value FROM _catalog_meta WHERE name='export_limit'"
+            ).fetchone()
+            if row is None:
+                db.execute(
+                    "INSERT INTO _catalog_meta(name, value) VALUES('export_limit', ?)",
+                    (self._export_limit,),
+                )
+            elif int(row[0]) != self._export_limit:
+                raise ValueError(
+                    'export_limit must stay %d for this database' % int(row[0])
+                )
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+    # -- helpers ---------------------------------------------------------
+
+    def _get_export(self, db, export_id):
+        if not isinstance(export_id, str) or not export_id:
+            raise ValueError('export_id must be a nonempty string')
+        row = db.execute(
+            'SELECT revision, confirmed, last_digest FROM _exports '
+            'WHERE export_id = ?',
+            (export_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError('unknown export_id: %r' % export_id)
+        return row
+
+    @property
+    def export_limit(self):
+        return self._export_limit
+
+    @property
+    def export_bytes(self):
+        """Bytes currently charged to unconfirmed export registrations."""
+        self._require_active()
+        db = self._connect()
+        try:
+            row = db.execute(
+                'SELECT COALESCE(SUM(b.body_len), 0) FROM _export_blobs b '
+                'WHERE EXISTS ('
+                'SELECT 1 FROM _export_items i JOIN _exports e '
+                'ON e.export_id = i.export_id '
+                'WHERE i.uid = b.uid AND e.confirmed = 0)'
+            ).fetchone()
+            return int(row[0])
+        finally:
+            db.close()
+
+    # -- registration ----------------------------------------------------
+
+    def begin_export(self, start, stop):
+        self._require_active()
+        if not isinstance(start, str) or not start:
+            raise ValueError('start must be a nonempty string')
+        if not isinstance(stop, str) or not stop:
+            raise ValueError('stop must be a nonempty string')
+        if not start < stop:
+            raise ValueError('require start < stop in Python string order')
+
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            count = db.execute('SELECT COUNT(*) FROM _exports').fetchone()[0]
+            if count >= MAX_EXPORTS:
+                raise ReadFull('too many outstanding export registrations')
+
+            revision = self._revision
+            seq_row = db.execute(
+                "SELECT value FROM _catalog_meta WHERE name='export_seq'"
+            ).fetchone()
+            next_seq = 1 if seq_row is None else int(seq_row[0]) + 1
+            export_id = 'export-%d' % next_seq
+
+            # Repair any current incarnations inside the range so the
+            # captured uid always points at the exact body now published.
+            range_keys = [
+                key
+                for (key,) in db.execute(
+                    'SELECT key FROM objects WHERE key >= ? AND key < ? '
+                    'ORDER BY key',
+                    (start, stop),
+                ).fetchall()
+            ]
+            self._repair_current(db, range_keys)
+
+            # Charge one distinct incarnation blob once.  All length math and
+            # body copies stay inside SQLite so registering a large range
+            # never materializes the bodies in Python.
+            current_charged = db.execute(
+                'SELECT COALESCE(SUM(b.body_len), 0) FROM _export_blobs b '
+                'WHERE EXISTS ('
+                'SELECT 1 FROM _export_items i JOIN _exports e '
+                'ON e.export_id = i.export_id '
+                'WHERE i.uid = b.uid AND e.confirmed = 0)'
+            ).fetchone()[0]
+            required = db.execute(
+                'SELECT COALESCE(SUM(v.body_len), 0) FROM objects o '
+                'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                'WHERE o.key >= ? AND o.key < ? '
+                'AND v.uid NOT IN (SELECT uid FROM _export_blobs)',
+                (start, stop),
+            ).fetchone()[0]
+            total = current_charged + required
+            if total > self._export_limit:
+                raise ExportFull(total, self._export_limit)
+
+            # Reuse existing blob references once per captured incarnation.
+            db.execute(
+                'UPDATE _export_blobs SET refcount = refcount + 1 '
+                'WHERE uid IN ('
+                'SELECT v.uid FROM objects o '
+                'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                'WHERE o.key >= ? AND o.key < ?)',
+                (start, stop),
+            )
+            # Copy the newly needed bodies directly between tables in C.
+            db.execute(
+                'INSERT INTO _export_blobs(uid, body, body_len, refcount) '
+                'SELECT v.uid, v.body, v.body_len, 1 FROM objects o '
+                'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                'WHERE o.key >= ? AND o.key < ? '
+                'AND v.uid NOT IN (SELECT uid FROM _export_blobs)',
+                (start, stop),
+            )
+
+            db.execute(
+                'INSERT INTO _exports(export_id, revision, confirmed, last_digest) '
+                'VALUES(?, ?, 0, NULL)',
+                (export_id, revision),
+            )
+            # Items reference the repaired current incarnations, in key
+            # order.  The bodies themselves stay in the shared blob store.
+            db.execute(
+                'INSERT INTO _export_items(export_id, key, uid) '
+                'SELECT ?, o.key, v.uid FROM objects o '
+                'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                'WHERE o.key >= ? AND o.key < ? ORDER BY o.key',
+                (export_id, start, stop),
+            )
+            if seq_row is None:
+                db.execute(
+                    "INSERT INTO _catalog_meta(name, value) VALUES('export_seq', ?)",
+                    (next_seq,),
+                )
+            else:
+                db.execute(
+                    "UPDATE _catalog_meta SET value = ? WHERE name='export_seq'",
+                    (next_seq,),
+                )
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+        return export_id, revision
+
+    # -- delivery --------------------------------------------------------
+
+    def write_export(self, export_id, destination):
+        self._require_active()
+        destination = os.fspath(destination)
+        if not isinstance(destination, str) or not destination:
+            raise ValueError('destination must be a nonempty path string')
+        directory = os.path.dirname(destination) or '.'
+        db = self._connect()
+        try:
+            revision, confirmed, _digest = self._get_export(db, export_id)
+        finally:
+            db.close()
+        if confirmed:
+            raise ValueError('export %r is already confirmed' % export_id)
+
+        tmp_name = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix='.export-', suffix='.tmp', dir=directory
+            )
+            hasher = hashlib.sha256()
+            with os.fdopen(fd, 'wb') as stream:
+                header = json.dumps(
+                    ['catalog-v1', export_id, revision],
+                    ensure_ascii=True,
+                    separators=(',', ':'),
+                ) + '\n'
+                stream.write(header.encode('ascii'))
+                hasher.update(header.encode('ascii'))
+
+                # Pages keep both the SQLite result and encoded lines bounded.
+                db = self._connect()
+                try:
+                    offset = 0
+                    while True:
+                        rows = db.execute(
+                            'SELECT i.key, b.body FROM _export_items i '
+                            'JOIN _export_blobs b ON b.uid = i.uid '
+                            'WHERE i.export_id = ? '
+                            'ORDER BY i.key LIMIT ? OFFSET ?',
+                            (export_id, _EXPORT_PAGE, offset),
+                        ).fetchall()
+                        if not rows:
+                            break
+                        for key, body in rows:
+                            line = json.dumps(
+                                [key, base64.standard_b64encode(body).decode('ascii')],
+                                ensure_ascii=True,
+                                separators=(',', ':'),
+                            ) + '\n'
+                            encoded = line.encode('ascii')
+                            stream.write(encoded)
+                            hasher.update(encoded)
+                        offset += len(rows)
+                finally:
+                    db.close()
+                stream.flush()
+                os.fsync(stream.fileno())
+            digest = hasher.hexdigest()
+            os.replace(tmp_name, destination)
+            tmp_name = None
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
+
+        # Record the successful, atomic delivery separately; no read
+        # transaction stays open between calls.
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = self._get_export(db, export_id)
+            if row[1]:
+                raise ValueError('export %r is already confirmed' % export_id)
+            db.execute(
+                'UPDATE _exports SET last_digest = ? WHERE export_id = ?',
+                (digest, export_id),
+            )
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+        return digest
+
+    def confirm_export(self, export_id, sha256):
+        self._require_active()
+        if (
+            not isinstance(sha256, str)
+            or len(sha256) != 64
+            or any(char not in '0123456789abcdef' for char in sha256)
+        ):
+            raise ValueError('sha256 must be 64 lowercase hex characters')
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            _revision, confirmed, last_digest = self._get_export(db, export_id)
+            if last_digest is None:
+                raise ValueError('export has no successful delivery yet')
+            if last_digest != sha256:
+                raise ExportDigestMismatch('digest does not match delivered file')
+            if not confirmed:
+                # Confirmation releases the byte quota immediately (the
+                # charged sum below only counts unconfirmed registrations)
+                # while the blob and key identity stay on disk for
+                # retirement until the registration is dropped.
+                db.execute(
+                    'UPDATE _exports SET confirmed = 1 WHERE export_id = ?',
+                    (export_id,),
+                )
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+        return None
+
+    def drop_export(self, export_id):
+        self._require_active()
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            _revision, confirmed, _digest = self._get_export(db, export_id)
+            # The blob outlives confirmation (retirement still needs its
+            # bytes) and is freed only when the last referencing registration
+            # is dropped, regardless of confirmed state.
+            db.execute(
+                'UPDATE _export_blobs SET refcount = refcount - 1 '
+                'WHERE uid IN (SELECT uid FROM _export_items WHERE export_id = ?)',
+                (export_id,),
+            )
+            db.execute('DELETE FROM _export_blobs WHERE refcount <= 0')
+            db.execute('DELETE FROM _export_items WHERE export_id = ?', (export_id,))
+            db.execute('DELETE FROM _exports WHERE export_id = ?', (export_id,))
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+        return None
+
+    # -- retirement ------------------------------------------------------
+
+    def retire_exported(self, export_id, keys):
+        self._require_active()
+        if not isinstance(keys, (list, tuple)):
+            raise ValueError('keys must be a list or tuple')
+        if not 1 <= len(keys) <= MAX_RETIRE_KEYS:
+            raise ValueError(
+                'keys must contain between 1 and %d keys' % MAX_RETIRE_KEYS
+            )
+        if any(not isinstance(key, str) or not key for key in keys):
+            raise ValueError('keys must be nonempty strings')
+        if len(set(keys)) != len(keys):
+            raise ValueError('keys must be distinct')
+
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            revision, confirmed, _digest = self._get_export(db, export_id)
+            if not confirmed:
+                db.execute('ROLLBACK')
+                return self._revision, [(key, 'unconfirmed') for key in keys]
+
+            # Retirement identity is the incarnation captured at registration
+            # time.  Incarnation uids come from the append-only
+            # ``_incarnations`` table and are never reused, so a
+            # delete/recreate or change/restore cycle yields a different uid
+            # even when the bytes happen to match again; surviving across a
+            # process restart keeps the same uid.  The SQL-side byte
+            # comparison guards against any repaired or legacy row, and no
+            # BLOB needs to be read into Python to classify the keys.
+            placeholders = ','.join('?' for _ in keys)
+            present = {
+                key
+                for (key,) in db.execute(
+                    'SELECT key FROM objects WHERE key IN (%s)' % placeholders,
+                    tuple(keys),
+                ).fetchall()
+            }
+            self._repair_current(db, [key for key in keys if key in present])
+            identity = dict(
+                db.execute(
+                    'SELECT i.key, (v.uid = i.uid AND o.body = b.body) '
+                    'FROM _export_items i '
+                    'JOIN _export_blobs b ON b.uid = i.uid '
+                    'JOIN objects o ON o.key = i.key '
+                    'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                    'WHERE i.export_id = ? AND i.key IN (%s)'
+                    % placeholders,
+                    (export_id, *keys),
+                ).fetchall()
+            )
+            covered = set(
+                key
+                for (key,) in db.execute(
+                    'SELECT key FROM _export_items WHERE export_id = ?',
+                    (export_id,),
+                ).fetchall()
+            )
+
+            decisions = []
+            retire = []
+            for key in keys:
+                if key not in covered:
+                    status = 'not_covered'
+                elif key not in present:
+                    status = 'absent'
+                elif not identity.get(key):
+                    status = 'changed'
+                else:
+                    status = 'retired'
+                    retire.append(key)
+                decisions.append((key, status))
+
+            if not retire:
+                db.execute('ROLLBACK')
+                return self._revision, decisions
+
+            # The deletions are one real publish: apply the same retention
+            # constraints as an ordinary publish before changing anything.
+            demanded = self._unclaimed_uids()
+            predicted = self._retained_for(db, demanded)
+            current_versions = {
+                key: (uid, length)
+                for key, uid, length in db.execute(
+                    'SELECT o.key, v.uid, v.body_len FROM objects o '
+                    'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                    'WHERE o.key IN (%s)' % ','.join('?' for _ in retire),
+                    tuple(retire),
+                ).fetchall()
+            }
+            for uid, length in (
+                (version[0], version[1]) for version in current_versions.values()
+            ):
+                if uid in demanded:
+                    predicted += length
+            if predicted > self._retained_limit:
+                raise RetentionFull(predicted, self._retained_limit)
+
+            new_revision = self._revision + 1
+            for key in retire:
+                uid = current_versions[key][0]
+                db.execute(
+                    'UPDATE _versions SET end_rev = ? WHERE uid = ?',
+                    (new_revision, uid),
+                )
+                db.execute('DELETE FROM objects WHERE key = ?', (key,))
+            self._reclaim_ended(db, demanded)
+            db.execute(
+                "UPDATE _catalog_meta SET value = ? WHERE name='revision'",
+                (new_revision,),
+            )
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+        self._revision = new_revision
+        return new_revision, decisions

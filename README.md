@@ -197,3 +197,136 @@ reused, so these decisions stay correct after the coordinating process
 restarts. Registrations, delivery digests, and confirmed identities are all
 durable; only in-memory read groups start empty after a reopen.
 
+## Receiving a handover: `ImportingCatalogReader`
+
+`ImportingCatalogReader(path, max_keys=..., retained_limit=..., export_limit=..., staging_dir=...)`
+keeps every read-group, publish and export behaviour of
+`ExportingCatalogReader` and adds the receiving side of a catalog handover.
+It opens both old (pre-export) databases and databases that already carry
+export registrations, transparently enabling the export tables on first use.
+
+A handover has three steps:
+
+1. `open_import(start, stop)` fences a half-open key range on the **target**
+   catalog and returns an in-memory, non-repeating ticket. Only one ticket may
+   be outstanding at a time (a second call raises `ReadFull`). The fence
+   snapshots the keys and incarnation ids currently in the range.
+2. `stage_import(ticket, source, export_id, source_revision, sha256)` reads the
+   complete `catalog-v1` file once through `source.read(n)`, verifies its
+   header identity and SHA-256, and lands it in the private `staging_dir`. The
+   target database is never written while a stream is being received, so an
+   independent SQLite connection can still take the write lock and read the
+   old catalog and revision. Format problems raise `ImportFormatError`; a
+   digest mismatch raises `ImportDigestMismatch`; either clears only this
+   attempt's staging and leaves the ticket ready for another stream.
+3. `install_import(ticket)` merges the verified file into the live catalog in
+   one transaction and returns `(revision, ((key, status), ...))`.
+
+Local ownership wins over the source: any key with a real publish after the
+fence (including a change made and then changed back, or a key inserted and
+deleted again) is reported `kept_local` and keeps its current state. A source
+key whose body differs is `installed`, an identical one is `unchanged`, and a
+key the source dropped is `removed`. A key created after fencing that the
+source never mentions stays untouched and does not appear in the decisions.
+
+### Two different retries
+
+The two failure surfaces retry differently:
+
+- **The source stream fails** (`ImportFormatError`, `ImportDigestMismatch`, or
+  an I/O error from `source.read`). Nothing was verified, so the same ticket
+  simply receives a fresh stream — the file must be re-sent.
+- **The target install fails** (`RetentionFull`, `ImportCapacity`, or a SQLite
+  error such as a trigger or lock timeout). The verified stream is already
+  staged, the transaction rolled back, and the catalog, revision, read-group
+  progress and ticket are all preserved. Once the condition clears, call
+  `install_import` again with the **same ticket and no re-streaming**.
+
+```python
+import asyncio
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from batch_read import (
+    ImportDigestMismatch,
+    ImportFormatError,
+    ImportingCatalogReader,
+    RetentionFull,
+)
+
+
+class FileSource:
+    """The only required surface is read(n); short reads are allowed."""
+
+    def __init__(self, path):
+        self._stream = open(path, 'rb')
+
+    def read(self, n):
+        return self._stream.read(n)
+
+    def close(self):
+        self._stream.close()
+
+
+async def receive(path, staging_dir, dump_path, export_id, revision, digest):
+    reader = ImportingCatalogReader(
+        path,
+        max_keys=4,
+        retained_limit=64,
+        export_limit=1 << 20,
+        staging_dir=staging_dir,
+    )
+    try:
+        ticket = reader.open_import('edge/', 'edge0')
+
+        # Retry mode 1: a stream failure means the file must be re-sent.
+        while True:
+            source = FileSource(dump_path)
+            try:
+                export_id, revision, key_count = reader.stage_import(
+                    ticket, source, export_id, revision, digest
+                )
+                break
+            except (ImportFormatError, ImportDigestMismatch):
+                continue  # ask the sender to deliver the file again
+            finally:
+                source.close()
+
+        # Retry mode 2: an install failure keeps the verified ticket, so the
+        # same staged stream is re-judged without re-reading the file.
+        while True:
+            try:
+                return reader.install_import(ticket)
+            except RetentionFull:
+                # Finish or cancel the read groups pinning old bodies first.
+                await asyncio.sleep(0)
+    finally:
+        reader.close()
+
+
+async def main():
+    with TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        staging = tmp / 'staging'
+        staging.mkdir()
+        # In a real handover the sender produces dump_path and digest; here
+        # they are assumed to have arrived out of band.
+        if (tmp / 'edge.dump').exists():
+            digest = hashlib.sha256(
+                (tmp / 'edge.dump').read_bytes()
+            ).hexdigest()
+            revision, decisions = await receive(
+                tmp / 'catalog.sqlite', staging,
+                tmp / 'edge.dump', 'source-1', 7, digest,
+            )
+            print(revision, decisions)
+
+
+asyncio.run(main())
+```
+
+On success, or when the reader is closed, the ticket is released and every
+staging artifact for it is removed; the target's own SQLite and WAL files
+never count toward staging.
+

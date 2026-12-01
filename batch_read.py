@@ -9,6 +9,7 @@ retires confirmed keys from the live catalog.
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -28,6 +29,13 @@ MAX_EXPORT_BYTES = 256 * 1024 * 1024
 MAX_RETIRE_KEYS = 128
 _EXPORT_PAGE = 64
 _LOCK_TIMEOUT_SECONDS = 0.1
+MAX_IMPORT_KEY_BYTES = 256
+MAX_IMPORT_SOURCE_ID_BYTES = 128
+MAX_IMPORT_RECORDS = 4096
+MAX_IMPORT_LINE_BYTES = 90 * 1024
+MAX_IMPORT_READ_BYTES = 128 * 1024
+MAX_IMPORT_REVISION = 2 ** 63 - 1
+_IMPORT_STAGING_HEADROOM = 16 * 1024 * 1024
 
 
 class ReadFull(Exception):
@@ -57,6 +65,25 @@ class RetentionFull(Exception):
         self.limit = limit
         super().__init__(
             'publish would retain %d bytes, limit is %d' % (required_bytes, limit)
+        )
+
+
+class ImportFormatError(Exception):
+    """Raised when a handover stream violates the catalog-v1 wire format."""
+
+
+class ImportDigestMismatch(Exception):
+    """Raised when a fully read handover stream fails its SHA-256 check."""
+
+
+class ImportCapacity(Exception):
+    """Raised when an install would grow the catalog past the key ceiling."""
+
+    def __init__(self, required_keys, limit):
+        self.required_keys = required_keys
+        self.limit = limit
+        super().__init__(
+            'install would hold %d keys, limit is %d' % (required_keys, limit)
         )
 
 
@@ -550,6 +577,56 @@ class CatalogBatchReader:
         )
         return new_uid
 
+    def _mint_many_from_objects(self, db, key_subselect_sql, params, start_rev):
+        """Mint current incarnations for many ``objects`` rows in pure SQL.
+
+        ``key_subselect_sql`` yields the keys to mint.  Bodies never leave
+        SQLite, so a full-capacity bulk install stays bounded in Python
+        memory.  The append-only ``_incarnations`` table (when present) keeps
+        allocating never-reused AUTOINCREMENT uids shared with ``_versions``.
+        """
+        has_incarnations = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_incarnations'"
+        ).fetchone()
+        if has_incarnations is None:
+            db.execute(
+                'INSERT INTO _versions'
+                '(key, body, start_rev, end_rev, body_len) '
+                'SELECT key, body, ?, NULL, length(body) FROM objects '
+                'WHERE key IN (%s)' % key_subselect_sql,
+                (start_rev, *params),
+            )
+            return
+        previous_max = db.execute(
+            'SELECT COALESCE(MAX(uid), 0) FROM _incarnations'
+        ).fetchone()[0]
+        db.execute(
+            'INSERT INTO _incarnations(key, body, body_len) '
+            'SELECT key, body, length(body) FROM objects '
+            'WHERE key IN (%s)' % key_subselect_sql,
+            tuple(params),
+        )
+        # Every row inserted above got a uid above the previous high-water
+        # mark; refresh the mark so the uid can never be reused.
+        max_uid = db.execute(
+            'SELECT COALESCE(MAX(uid), 0) FROM _incarnations'
+        ).fetchone()[0]
+        db.execute(
+            "INSERT OR REPLACE INTO sqlite_sequence(name, seq) "
+            "VALUES('_incarnations', ?)",
+            (max_uid,),
+        )
+        # Only the rows just allocated (uid above the old mark) become the
+        # new current versions; older incarnations of the same keys stay
+        # historical.
+        db.execute(
+            'INSERT INTO _versions'
+            '(uid, key, body, start_rev, end_rev, body_len) '
+            'SELECT uid, key, body, ?, NULL, body_len FROM _incarnations '
+            'WHERE uid > ? AND key IN (%s)' % key_subselect_sql,
+            (start_rev, previous_max, *params),
+        )
+
     def _repair_current(self, db, keys):
         """Ensure each live key has a current, body-matching version row.
 
@@ -683,7 +760,17 @@ class CatalogBatchReader:
         finally:
             db.close()
         self._revision = new_revision
+        if effective:
+            self._note_published(effective.keys())
         return new_revision
+
+    def _note_published(self, keys):
+        """Hook: these keys experienced a real catalog write at this revision.
+
+        The base reader has nothing to remember; the importing subclass uses
+        the record to distinguish local changes made after an import range was
+        fenced off from keys that merely look the same again.
+        """
 
 
 class ExportingCatalogReader(CatalogBatchReader):
@@ -1199,4 +1286,584 @@ class ExportingCatalogReader(CatalogBatchReader):
         finally:
             db.close()
         self._revision = new_revision
+        self._note_published(retire)
         return new_revision, decisions
+
+
+class ImportingCatalogReader(ExportingCatalogReader):
+    """Receiving-side reader that installs a handover ``catalog-v1`` file.
+
+    A handover is fenced with :meth:`open_import`, which snapshots the target
+    keys in a half-open range.  The complete source file is then streamed once
+    through :meth:`stage_import` into a private staging directory; the target
+    database is never written while a stream is being received.
+    :meth:`install_import` merges the verified file into the live catalog in a
+    single transaction: keys the source dropped are removed, while keys with a
+    real local publish after fencing stay under local ownership.
+
+    Tickets exist only inside this coordinating instance.  A process restart
+    simply starts a new handover; nothing is persisted about tickets, and the
+    staging directory is exclusive to one instance.
+    """
+
+    def __init__(self, path, *, max_keys, retained_limit, export_limit,
+                 staging_dir):
+        staging_dir = os.fspath(staging_dir)
+        if not isinstance(staging_dir, str) or not staging_dir:
+            raise ValueError('staging_dir must be a nonempty path string')
+        if not os.path.isdir(staging_dir):
+            raise ValueError('staging_dir must be an existing directory')
+        if os.listdir(staging_dir):
+            raise ValueError('staging_dir must be empty')
+        super().__init__(
+            path, max_keys=max_keys, retained_limit=retained_limit,
+            export_limit=export_limit,
+        )
+        self._staging_dir = staging_dir
+        self._ticket = None
+        self._ticket_seq = 0
+
+    # -- lifecycle -------------------------------------------------------
+
+    def close(self):
+        if self._ticket is not None:
+            self._release_ticket(self._ticket)
+        super().close()
+
+    def _note_published(self, keys):
+        state = self._ticket
+        if state is None:
+            return
+        start, stop = state['start'], state['stop']
+        touched = state['touched']
+        for key in keys:
+            if start <= key < stop:
+                touched.add(key)
+
+    # -- small helpers ---------------------------------------------------
+
+    @staticmethod
+    def _valid_endpoint(value):
+        return (
+            isinstance(value, str)
+            and 1 <= len(value.encode('utf-8')) <= MAX_IMPORT_KEY_BYTES
+        )
+
+    @staticmethod
+    def _valid_key(value):
+        return (
+            isinstance(value, str)
+            and 1 <= len(value.encode('utf-8')) <= MAX_IMPORT_KEY_BYTES
+        )
+
+    def _staging_path(self, name):
+        return os.path.join(self._staging_dir, name)
+
+    def _staging_logical_bytes(self):
+        total = 0
+        for name in os.listdir(self._staging_dir):
+            if name.startswith('.import-'):
+                try:
+                    total += os.path.getsize(
+                        os.path.join(self._staging_dir, name)
+                    )
+                except OSError:
+                    pass
+        return total
+
+    @staticmethod
+    def _unlink(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _require_ticket(self, ticket):
+        if not isinstance(ticket, str) or not ticket:
+            raise ValueError('ticket must be a nonempty string')
+        state = self._ticket
+        if state is None or state['ticket'] != ticket:
+            raise ValueError('unknown, spent or dropped import ticket')
+        return state
+
+    def _release_ticket(self, state):
+        for name in (
+            '.import-%s.sqlite' % state['ticket'],
+        ):
+            self._unlink(self._staging_path(name))
+        for attempt in range(1, state['attempts'] + 1):
+            self._unlink(self._staging_path(
+                '.import-%s-attempt-%d.sqlite' % (state['ticket'], attempt)
+            ))
+        self._ticket = None
+
+    # -- fencing ---------------------------------------------------------
+
+    def open_import(self, start, stop):
+        self._require_active()
+        if not self._valid_endpoint(start) or not self._valid_endpoint(stop):
+            raise ValueError(
+                'endpoints must be strings of 1..%d UTF-8 bytes'
+                % MAX_IMPORT_KEY_BYTES
+            )
+        if not start < stop:
+            raise ValueError('require start < stop in Python string order')
+        if self._ticket is not None:
+            raise ReadFull('another import ticket is still outstanding')
+
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            range_keys = [
+                key
+                for (key,) in db.execute(
+                    'SELECT key FROM objects WHERE key >= ? AND key < ? '
+                    'ORDER BY key',
+                    (start, stop),
+                ).fetchall()
+            ]
+            for key in range_keys:
+                if not self._valid_key(key):
+                    raise ValueError(
+                        'range contains a key longer than %d UTF-8 bytes'
+                        % MAX_IMPORT_KEY_BYTES
+                    )
+            # Repair first so the snapshot stores the exact current
+            # incarnation uid for every fenced key.
+            self._repair_current(db, range_keys)
+            scoped = dict(
+                db.execute(
+                    'SELECT o.key, v.uid FROM objects o '
+                    'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                    'WHERE o.key >= ? AND o.key < ?',
+                    (start, stop),
+                ).fetchall()
+            )
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+        self._ticket_seq += 1
+        ticket = 'import-%d' % self._ticket_seq
+        self._ticket = {
+            'ticket': ticket,
+            'start': start,
+            'stop': stop,
+            'scoped': scoped,
+            'touched': set(),
+            'verified': False,
+            'attempts': 0,
+            'staging_path': None,
+            'export_id': None,
+            'source_revision': None,
+            'key_count': 0,
+        }
+        return ticket
+
+    def drop_import(self, ticket):
+        self._require_active()
+        state = self._require_ticket(ticket)
+        self._release_ticket(state)
+        return None
+
+    # -- streaming intake ------------------------------------------------
+
+    @staticmethod
+    def _validate_identity(export_id, source_revision, sha256):
+        if (
+            not isinstance(export_id, str)
+            or not 1 <= len(export_id.encode('utf-8'))
+            <= MAX_IMPORT_SOURCE_ID_BYTES
+        ):
+            raise ValueError(
+                'export_id must be a string of 1..%d UTF-8 bytes'
+                % MAX_IMPORT_SOURCE_ID_BYTES
+            )
+        if (
+            type(source_revision) is not int
+            or source_revision < 0
+            or source_revision > MAX_IMPORT_REVISION
+        ):
+            raise ValueError(
+                'source_revision must be an integer in [0, 2^63-1]'
+            )
+        if (
+            not isinstance(sha256, str)
+            or len(sha256) != 64
+            or any(char not in '0123456789abcdef' for char in sha256)
+        ):
+            raise ValueError('sha256 must be 64 lowercase hex characters')
+
+    def _open_staging_db(self, state):
+        state['attempts'] += 1
+        path = self._staging_path(
+            '.import-%s-attempt-%d.sqlite' % (state['ticket'], state['attempts'])
+        )
+        staging = sqlite3.connect(path, isolation_level=None)
+        try:
+            staging.execute('PRAGMA journal_mode=OFF')
+            staging.execute('PRAGMA synchronous=OFF')
+            staging.execute('PRAGMA temp_store=MEMORY')
+            staging.execute('PRAGMA cache_size=-256')
+            staging.execute(
+                'CREATE TABLE items ('
+                'seq INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, '
+                'body BLOB NOT NULL)'
+            )
+        except Exception:
+            staging.close()
+            self._unlink(path)
+            raise
+        return staging, path
+
+    def stage_import(self, ticket, source, export_id, source_revision, sha256):
+        self._require_active()
+        state = self._require_ticket(ticket)
+        if state['verified']:
+            raise ValueError('ticket already verified; open a new import')
+        self._validate_identity(export_id, source_revision, sha256)
+        read = getattr(source, 'read', None)
+        if not callable(read):
+            raise ValueError('source must provide a read(n) method')
+
+        staging, attempt_path = self._open_staging_db(state)
+        hasher = hashlib.sha256()
+        received = 0
+        record_count = 0
+        header_seen = False
+        previous_key = None
+        buffer = b''
+        success = False
+        try:
+            while True:
+                chunk = read(MAX_IMPORT_READ_BYTES // 2)
+                if chunk is None or not isinstance(chunk, bytes):
+                    raise ImportFormatError('source.read returned non-bytes data')
+                if not chunk:
+                    break
+                received += len(chunk)
+                hasher.update(chunk)
+                buffer += chunk
+                while True:
+                    newline = buffer.find(b'\n')
+                    if newline < 0:
+                        if len(buffer) > MAX_IMPORT_LINE_BYTES:
+                            raise ImportFormatError(
+                                'stream line exceeds %d bytes'
+                                % MAX_IMPORT_LINE_BYTES
+                            )
+                        break
+                    line = buffer[:newline + 1]
+                    buffer = buffer[newline + 1:]
+                    if len(line) > MAX_IMPORT_LINE_BYTES:
+                        raise ImportFormatError(
+                            'stream line exceeds %d bytes'
+                            % MAX_IMPORT_LINE_BYTES
+                        )
+                    if not line.isascii():
+                        raise ImportFormatError('stream lines must be ASCII JSON')
+                    payload = line[:-1]
+                    try:
+                        parsed = json.loads(payload)
+                    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                        raise ImportFormatError('invalid JSON line: %s' % error)
+                    if not header_seen:
+                        if (
+                            not isinstance(parsed, list)
+                            or len(parsed) != 3
+                            or parsed[0] != 'catalog-v1'
+                            or not isinstance(parsed[1], str)
+                            or type(parsed[2]) is not int
+                        ):
+                            raise ImportFormatError('invalid catalog-v1 header')
+                        if (
+                            parsed[1] != export_id
+                            or parsed[2] != source_revision
+                        ):
+                            raise ImportFormatError(
+                                'header identity does not match the staged export'
+                            )
+                        header_seen = True
+                        continue
+                    if (
+                        not isinstance(parsed, list)
+                        or len(parsed) != 2
+                        or not isinstance(parsed[0], str)
+                        or not isinstance(parsed[1], str)
+                    ):
+                        raise ImportFormatError('invalid catalog record line')
+                    key, blob = parsed
+                    if not self._valid_key(key):
+                        raise ImportFormatError(
+                            'record key must be 1..%d UTF-8 bytes'
+                            % MAX_IMPORT_KEY_BYTES
+                        )
+                    if not (state['start'] <= key < state['stop']):
+                        raise ImportFormatError(
+                            'record key %r falls outside the ticket range' % key
+                        )
+                    if previous_key is not None and not key > previous_key:
+                        raise ImportFormatError(
+                            'record keys must be strictly ascending'
+                        )
+                    try:
+                        body = base64.b64decode(blob, validate=True)
+                    except (binascii.Error, ValueError) as error:
+                        raise ImportFormatError(
+                            'invalid standard base64 body: %s' % error
+                        )
+                    if len(body) > MAX_BODY_BYTES:
+                        raise ImportFormatError(
+                            'record body exceeds %d bytes' % MAX_BODY_BYTES
+                        )
+                    record_count += 1
+                    if record_count > MAX_IMPORT_RECORDS:
+                        raise ImportFormatError(
+                            'stream carries more than %d records'
+                            % MAX_IMPORT_RECORDS
+                        )
+                    staging.execute(
+                        'INSERT INTO items(seq, key, body) VALUES(?, ?, ?)',
+                        (record_count, key, body),
+                    )
+                    previous_key = key
+                    # Invariant: every staging file stays within the received
+                    # bytes plus the fixed headroom (the target SQLite files
+                    # live elsewhere and never count toward this budget).
+                    if (
+                        self._staging_logical_bytes()
+                        > received + _IMPORT_STAGING_HEADROOM
+                    ):
+                        raise ImportFormatError(
+                            'staging exceeded the received-byte budget'
+                        )
+            if not header_seen:
+                raise ImportFormatError('stream ended before the catalog-v1 header')
+            if buffer:
+                raise ImportFormatError('stream ends without a final newline')
+            if hasher.hexdigest() != sha256:
+                raise ImportDigestMismatch(
+                    'stream bytes do not match the supplied SHA-256'
+                )
+            success = True
+        finally:
+            staging.close()
+            if not success:
+                # A failed intake leaves the ticket usable for another stream.
+                self._unlink(attempt_path)
+        final_path = self._staging_path('.import-%s.sqlite' % state['ticket'])
+        os.replace(attempt_path, final_path)
+        state['staging_path'] = final_path
+        state['verified'] = True
+        state['export_id'] = export_id
+        state['source_revision'] = source_revision
+        state['key_count'] = record_count
+        return export_id, source_revision, record_count
+
+    # -- install ---------------------------------------------------------
+
+    def _flush_touched(self, state):
+        """Persist the locally touched key set into the staging database.
+
+        An install may be retried with the same verified ticket, so the table
+        is rebuilt rather than appended to.
+        """
+        staging = sqlite3.connect(state['staging_path'], isolation_level=None)
+        try:
+            staging.execute('PRAGMA journal_mode=OFF')
+            staging.execute('PRAGMA synchronous=OFF')
+            staging.execute('PRAGMA temp_store=MEMORY')
+            staging.execute('DROP TABLE IF EXISTS touched')
+            staging.execute('CREATE TABLE touched (key TEXT PRIMARY KEY)')
+            if state['touched']:
+                staging.executemany(
+                    'INSERT INTO touched(key) VALUES(?)',
+                    [(key,) for key in sorted(state['touched'])],
+                )
+        finally:
+            staging.close()
+
+    def install_import(self, ticket):
+        self._require_active()
+        state = self._require_ticket(ticket)
+        if not state['verified']:
+            raise ValueError('ticket has no verified stream yet')
+
+        self._flush_touched(state)
+        scoped = state['scoped']
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        attached = False
+        try:
+            # Keep the attached staging database from flooding this
+            # connection's page cache: bound the cache and avoid memory-mapped
+            # reads so a full-capacity install stays within the RSS budget.
+            db.execute('PRAGMA cache_size=-2048')
+            db.execute('PRAGMA mmap_size=0')
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('ATTACH DATABASE ? AS imp', (state['staging_path'],))
+            attached = True
+            # Idempotent over retries on the same connection: temp tables
+            # survive a ROLLBACK.
+            db.execute('DROP TABLE IF EXISTS temp.scoped')
+            db.execute('DROP TABLE IF EXISTS temp.decision')
+            db.execute(
+                'CREATE TEMP TABLE scoped (key TEXT PRIMARY KEY, uid INTEGER)'
+            )
+            if scoped:
+                scoped_items = list(scoped.items())
+                for offset in range(0, len(scoped_items), _EXPORT_PAGE):
+                    db.executemany(
+                        'INSERT INTO scoped(key, uid) VALUES(?, ?)',
+                        scoped_items[offset:offset + _EXPORT_PAGE],
+                    )
+
+            # One SQL classification pass.  BLOB and uid comparisons stay in
+            # SQLite C space, so no catalog body is materialized in Python even
+            # for a full-capacity install.  The candidate universe is the
+            # fenced snapshot, the source file, and every key with a real local
+            # write after fencing (including ones absent at fence time that
+            # were inserted and later deleted).
+            db.execute(
+                'CREATE TEMP TABLE IF NOT EXISTS decision '
+                '(key TEXT PRIMARY KEY, status TEXT NOT NULL)'
+            )
+            db.execute(
+                'INSERT INTO decision(key, status) '
+                'SELECT k.key, '
+                'CASE '
+                # A real local publish after fencing always wins.  For a key
+                # present at fence time a changed current incarnation also
+                # means local ownership even without an explicit write record.
+                '  WHEN t.key IS NOT NULL OR '
+                '       (s.key IS NOT NULL AND v.uid IS NOT s.uid) '
+                "    THEN 'kept_local' "
+                '  WHEN i.key IS NOT NULL THEN '
+                "    CASE WHEN o.key IS NULL OR o.body != i.body "
+                "         THEN 'installed' ELSE 'unchanged' END "
+                "  ELSE 'removed' "
+                'END '
+                'FROM ('
+                '  SELECT key FROM scoped '
+                '  UNION SELECT key FROM imp.items '
+                '  UNION SELECT key FROM imp.touched'
+                ') k '
+                'LEFT JOIN scoped s ON s.key = k.key '
+                'LEFT JOIN imp.touched t ON t.key = k.key '
+                'LEFT JOIN objects o ON o.key = k.key '
+                'LEFT JOIN _versions v ON v.key = k.key AND v.end_rev IS NULL '
+                'LEFT JOIN imp.items i ON i.key = k.key'
+            )
+            # A key created after fencing that the source never mentions and
+            # that is still live is purely local: it leaves no decision and is
+            # untouched by the install.  (A touched key that was deleted again
+            # stays classified, so its local churn is still acknowledged.)
+            db.execute(
+                'DELETE FROM decision WHERE '
+                'key IN (SELECT key FROM imp.touched) '
+                'AND key NOT IN (SELECT key FROM scoped) '
+                'AND key NOT IN (SELECT key FROM imp.items) '
+                "AND status = 'kept_local' "
+                'AND EXISTS (SELECT 1 FROM objects o WHERE o.key = decision.key)'
+            )
+
+            required_keys = db.execute(
+                'SELECT (SELECT COUNT(*) FROM objects) '
+                "+ (SELECT COUNT(*) FROM decision d WHERE status = 'installed' "
+                '   AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.key = d.key)) '
+                "- (SELECT COUNT(*) FROM decision d WHERE status = 'removed' "
+                '   AND EXISTS (SELECT 1 FROM objects o WHERE o.key = d.key))'
+            ).fetchone()[0]
+            if required_keys > MAX_CATALOG_KEYS:
+                raise ImportCapacity(required_keys, MAX_CATALOG_KEYS)
+
+            # Retention: superseded live versions still demanded by read
+            # groups keep billing against the same budget as a normal publish.
+            demanded = self._unclaimed_uids()
+            predicted = self._retained_for(db, demanded)
+            ending_versions = db.execute(
+                'SELECT v.uid, v.body_len FROM decision d '
+                'JOIN objects o ON o.key = d.key '
+                'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                "WHERE d.status IN ('installed', 'removed')"
+            ).fetchall()
+            for uid, length in ending_versions:
+                if uid in demanded:
+                    predicted += length
+            if predicted > self._retained_limit:
+                raise RetentionFull(predicted, self._retained_limit)
+
+            decisions = db.execute(
+                'SELECT key, status FROM decision ORDER BY key'
+            ).fetchall()
+            effective = db.execute(
+                "SELECT COUNT(*) FROM decision "
+                "WHERE status IN ('installed', 'removed')"
+            ).fetchone()[0]
+
+            if not effective:
+                db.execute('ROLLBACK')
+                current_revision = self._revision
+            else:
+                new_revision = self._revision + 1
+                # End every superseded live version first, so the incarnations
+                # minted below stay current (end_rev NULL).  The ordering keeps
+                # an injected trigger failure inside this one transaction.
+                db.execute(
+                    'UPDATE _versions SET end_rev = ? '
+                    'WHERE end_rev IS NULL AND key IN ('
+                    "SELECT key FROM decision WHERE status IN "
+                    "('installed', 'removed'))",
+                    (new_revision,),
+                )
+                # Copy every new body into objects straight from the staging
+                # database; no BLOB passes through Python.
+                db.execute(
+                    'INSERT OR REPLACE INTO objects(key, body) '
+                    'SELECT key, body FROM imp.items WHERE key IN ('
+                    "SELECT key FROM decision WHERE status = 'installed')"
+                )
+                self._mint_many_from_objects(
+                    db,
+                    "SELECT key FROM decision WHERE status = 'installed'",
+                    (),
+                    new_revision,
+                )
+                db.execute(
+                    "DELETE FROM objects WHERE key IN ("
+                    "SELECT key FROM decision WHERE status = 'removed')"
+                )
+                self._reclaim_ended(db, demanded)
+                db.execute(
+                    "UPDATE _catalog_meta SET value = ? WHERE name = 'revision'",
+                    (new_revision,),
+                )
+                db.execute('COMMIT')
+                current_revision = new_revision
+                self._revision = new_revision
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            if attached:
+                try:
+                    db.execute('DETACH DATABASE imp')
+                except sqlite3.Error:
+                    pass
+            db.close()
+
+        # Success (including a no-op merge) releases the ticket and every
+        # staging artifact; failures keep the verified ticket for a replay.
+        self._release_ticket(state)
+        return current_revision, tuple(decisions)

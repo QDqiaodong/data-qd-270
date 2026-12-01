@@ -87,6 +87,35 @@ class ImportCapacity(Exception):
         )
 
 
+class RolloutNoPlan(Exception):
+    """Raised when no complete maintenance-window arrangement exists."""
+
+
+class RolloutUnsafe(Exception):
+    """Raised when still-running phases would make a planned window unsafe."""
+
+    def __init__(self, window, consumer, provider, consumer_phase, provider_phase):
+        self.window = window
+        self.consumer = consumer
+        self.provider = provider
+        self.consumer_phase = consumer_phase
+        self.provider_phase = provider_phase
+        super().__init__(
+            'window %s unsafe: %r=%r cannot run with %r=%r'
+            % (window, consumer, consumer_phase, provider, provider_phase)
+        )
+
+
+class RolloutProtected(Exception):
+    """Raised when an ordinary write would change an active rollout key."""
+
+    def __init__(self, keys):
+        self.keys = tuple(sorted(keys))
+        super().__init__(
+            'active rollout protects keys: %r' % (self.keys,)
+        )
+
+
 class BatchReader:
     def __init__(self, fetch, *, max_keys):
         if type(max_keys) is not int or max_keys < 1:
@@ -668,6 +697,15 @@ class CatalogBatchReader:
 
     def publish(self, changes):
         self._require_active()
+        self._validate_changes(changes)
+        new_revision, effective = self._publish_locked(changes)
+        self._revision = new_revision
+        if effective:
+            self._note_published(effective.keys())
+        return new_revision
+
+    @staticmethod
+    def _validate_changes(changes):
         if not isinstance(changes, dict):
             raise ValueError('changes must be a dict')
         if not 1 <= len(changes) <= MAX_PUBLISH_KEYS:
@@ -681,6 +719,17 @@ class CatalogBatchReader:
                 if len(body) > MAX_BODY_BYTES:
                     raise ValueError('change body exceeds %d bytes' % MAX_BODY_BYTES)
 
+    def _publish_locked(self, changes, *, protected=None):
+        """Commit ``changes`` in one transaction, honoring ``protected`` keys.
+
+        ``protected`` defaults to the keys an active rollout protects; an
+        explicit empty set lets the rollout publish its own window.  Returns
+        ``(new_revision, effective)`` without updating the in-memory revision;
+        callers do that only after the commit succeeds.
+        """
+        if protected is None:
+            protected = self._protected_rollout_keys()
+        protected = set(protected)
         new_revision = self._revision + 1
         db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
         try:
@@ -702,6 +751,9 @@ class CatalogBatchReader:
                         effective[key] = None
                 elif old != body:
                     effective[key] = body
+            # An ordinary write that really changes a rollout key is refused
+            # inside this same transaction, before any mutation.
+            self._check_protected(db, changes, protected, current)
 
             inserts = sum(
                 1 for key, body in effective.items()
@@ -759,10 +811,46 @@ class CatalogBatchReader:
             raise
         finally:
             db.close()
-        self._revision = new_revision
-        if effective:
-            self._note_published(effective.keys())
-        return new_revision
+        return new_revision, effective
+
+    def _protected_rollout_keys(self):
+        """Keys an active rollout protects from ordinary writes, if any."""
+        return frozenset()
+
+    def _check_protected(self, db, changes, protected, current=None):
+        """Raise if a real write would touch a protected rollout key.
+
+        Runs inside the caller's transaction, before any mutation.  Only
+        entries that actually change the live catalog count, so an identical
+        re-publish of a protected body stays a no-op.  ``current`` may carry
+        an already-read snapshot of the live bodies for these keys.
+        """
+        protected = set(protected)
+        if not protected:
+            return
+        candidates = [key for key in changes if key in protected]
+        if not candidates:
+            return
+        if current is None:
+            placeholders = ','.join('?' for _ in candidates)
+            current = dict(
+                db.execute(
+                    'SELECT key, body FROM objects WHERE key IN (%s)'
+                    % placeholders,
+                    tuple(candidates),
+                ).fetchall()
+            )
+        changed = []
+        for key in candidates:
+            old = current.get(key)
+            body = changes[key]
+            if body is None:
+                if old is not None:
+                    changed.append(key)
+            elif old != body:
+                changed.append(key)
+        if changed:
+            raise RolloutProtected(changed)
 
     def _note_published(self, keys):
         """Hook: these keys experienced a real catalog write at this revision.
@@ -1241,6 +1329,12 @@ class ExportingCatalogReader(CatalogBatchReader):
             if not retire:
                 db.execute('ROLLBACK')
                 return self._revision, decisions
+
+            # A deletion of a protected rollout key is a real catalog change
+            # and must be refused in this same transaction.
+            self._check_protected(
+                db, {key: None for key in retire}, self._protected_rollout_keys()
+            )
 
             # The deletions are one real publish: apply the same retention
             # constraints as an ordinary publish before changing anything.
@@ -1775,6 +1869,40 @@ class ImportingCatalogReader(ExportingCatalogReader):
                 'AND EXISTS (SELECT 1 FROM objects o WHERE o.key = decision.key)'
             )
 
+            decisions = db.execute(
+                'SELECT key, status FROM decision ORDER BY key'
+            ).fetchall()
+            effective = db.execute(
+                "SELECT COUNT(*) FROM decision "
+                "WHERE status IN ('installed', 'removed')"
+            ).fetchone()[0]
+
+            # An active rollout owns its participating keys: any real change
+            # to one of them is refused in this same transaction, so neither
+            # the catalog nor the verified ticket changes.  The decision
+            # table already classifies real changes, so no body is copied to
+            # Python.  This check runs before the capacity and retention
+            # decisions so a protected key is reported as such.
+            protected = self._protected_rollout_keys()
+            if effective and protected:
+                order = tuple(sorted(protected))
+                marks = ','.join('?' for _ in order)
+                hits = {
+                    key
+                    for (key,) in db.execute(
+                        "SELECT key FROM decision "
+                        "WHERE status = 'installed' AND key IN (%s) "
+                        'UNION '
+                        "SELECT d.key FROM decision d "
+                        "JOIN objects o ON o.key = d.key "
+                        "WHERE d.status = 'removed' AND d.key IN (%s)"
+                        % (marks, marks),
+                        order + order,
+                    ).fetchall()
+                }
+                if hits:
+                    raise RolloutProtected(hits)
+
             required_keys = db.execute(
                 'SELECT (SELECT COUNT(*) FROM objects) '
                 "+ (SELECT COUNT(*) FROM decision d WHERE status = 'installed' "
@@ -1800,14 +1928,6 @@ class ImportingCatalogReader(ExportingCatalogReader):
                     predicted += length
             if predicted > self._retained_limit:
                 raise RetentionFull(predicted, self._retained_limit)
-
-            decisions = db.execute(
-                'SELECT key, status FROM decision ORDER BY key'
-            ).fetchall()
-            effective = db.execute(
-                "SELECT COUNT(*) FROM decision "
-                "WHERE status IN ('installed', 'removed')"
-            ).fetchone()[0]
 
             if not effective:
                 db.execute('ROLLBACK')
@@ -1867,3 +1987,544 @@ class ImportingCatalogReader(ExportingCatalogReader):
         # staging artifact; failures keep the verified ticket for a replay.
         self._release_ticket(state)
         return current_revision, tuple(decisions)
+
+
+
+
+MAX_ROLLOUT_KEYS = 8
+MAX_COMPAT_RELATIONS = 16
+MAX_COMPAT_PAIRS = 9
+MAX_ROLLOUT_WINDOWS = 8
+MAX_WINDOW_LIMIT = 4
+MAX_RUNNING_PHASES = 3
+
+
+def _rollout_key_ok(key):
+    return (
+        isinstance(key, str)
+        and 1 <= len(key.encode('utf-8')) <= MAX_IMPORT_KEY_BYTES
+    )
+
+
+def _rollout_body_ok(body):
+    return isinstance(body, bytes) and len(body) <= MAX_BODY_BYTES
+
+
+class _PlanWindow:
+    __slots__ = ('index', 'limit', 'eligible')
+
+    def __init__(self, index, limit, eligible):
+        self.index = index
+        self.limit = limit
+        self.eligible = eligible
+
+
+class RollingCatalogReader(ImportingCatalogReader):
+    """Plan and execute a checked multi-window configuration rollout.
+
+    ``plan_rollout`` searches for a complete window-by-window arrangement
+    against the committed catalog and the declared compatibility facts.
+    ``advance_rollout`` re-checks every directed relation against the phases
+    that may really still be running before committing one window's bodies in
+    a single publish.  While a plan is active, ordinary publishes, confirmed
+    export retirement and verified import installs may not change any
+    participating key.
+    """
+
+    def __init__(self, path, *, max_keys, retained_limit, export_limit,
+                 staging_dir):
+        super().__init__(
+            path, max_keys=max_keys, retained_limit=retained_limit,
+            export_limit=export_limit, staging_dir=staging_dir,
+        )
+        self._rollout = None
+
+    # -- lifecycle / protection -----------------------------------------
+
+    def close(self):
+        self._rollout = None
+        super().close()
+
+    def _protected_rollout_keys(self):
+        state = self._rollout
+        return frozenset() if state is None else state['keys']
+
+    @staticmethod
+    def _phase_of_body(bodies, key, body):
+        target, bridge = bodies[key]
+        if body == target:
+            return 'target'
+        if bridge is not None and body == bridge:
+            return 'bridge'
+        return 'current'
+
+    def _phase_bodies(self, key, phase):
+        target, bridge = self._rollout['bodies'][key]
+        if phase == 'target':
+            return target
+        if phase == 'bridge':
+            if bridge is None:
+                raise ValueError('key %r has no bridge phase' % key)
+            return bridge
+        raise ValueError('cannot publish the current phase of %r' % key)
+
+    # -- planning --------------------------------------------------------
+
+    def plan_rollout(self, specs, compat, windows):
+        self._require_active()
+        if self._rollout is not None:
+            raise ValueError('a rollout plan is already active')
+
+        keys, bodies, edges = self._validate_specs(specs, compat)
+        window_defs = self._validate_windows(windows, keys)
+        current = self._read_current(keys, bodies)
+
+        if not self._stationary_ok(current, edges):
+            raise RolloutNoPlan(
+                'the initial committed state is not compatible'
+            )
+        final = {key: 'target' for key in keys}
+        if not self._stationary_ok(final, edges):
+            raise RolloutNoPlan(
+                'the final target state is not compatible'
+            )
+        plans = self._search(keys, bodies, current, edges, window_defs)
+        if plans is None:
+            raise RolloutNoPlan('no complete rollout arrangement exists')
+
+        arrangement = []
+        for definition in window_defs:
+            changes = plans.get(definition.index, {})
+            arrangement.append(tuple(
+                (key, changes[key]) for key in sorted(changes)
+            ))
+        arrangement = tuple(arrangement)
+
+        self._rollout = {
+            'keys': frozenset(keys),
+            'bodies': bodies,
+            'edges': edges,
+            'windows': arrangement,
+            'plans': {
+                definition.index: dict(plans.get(definition.index, {}))
+                for definition in window_defs
+            },
+            'advanced': set(),
+            'committed': {},
+        }
+        return arrangement
+
+    def _validate_specs(self, specs, compat):
+        if not isinstance(specs, dict):
+            raise ValueError('specs must be a dict')
+        if not 1 <= len(specs) <= MAX_ROLLOUT_KEYS:
+            raise ValueError(
+                'specs must contain between 1 and %d keys' % MAX_ROLLOUT_KEYS
+            )
+        bodies = {}
+        for key, value in specs.items():
+            if not _rollout_key_ok(key):
+                raise ValueError(
+                    'specs keys must be strings of 1..%d UTF-8 bytes'
+                    % MAX_IMPORT_KEY_BYTES
+                )
+            if not isinstance(value, dict):
+                raise ValueError('each spec value must be a dict')
+            if set(value) - {'target', 'bridge'}:
+                raise ValueError('specs values may only carry target and bridge')
+            if 'target' not in value or not _rollout_body_ok(value['target']):
+                raise ValueError('each spec needs a bytes target body')
+            target = value['target']
+            bridge = value.get('bridge')
+            if 'bridge' in value and not _rollout_body_ok(bridge):
+                raise ValueError('bridge bodies must be bytes up to %d bytes'
+                                 % MAX_BODY_BYTES)
+            bodies[key] = (target, bridge)
+
+        if not isinstance(compat, dict):
+            raise ValueError('compat must be a dict')
+        if len(compat) > MAX_COMPAT_RELATIONS:
+            raise ValueError(
+                'compat may hold at most %d relations' % MAX_COMPAT_RELATIONS
+            )
+        edges = {}
+        for relation, pairs in compat.items():
+            if not isinstance(relation, tuple) or len(relation) != 2:
+                raise ValueError('compat keys must be (consumer, provider) pairs')
+            consumer, provider = relation
+            if not isinstance(consumer, str) or not isinstance(provider, str):
+                raise ValueError('compat relations must name two managed keys')
+            if consumer not in bodies or provider not in bodies:
+                raise ValueError('compat relations must name two managed keys')
+            if consumer == provider:
+                raise ValueError('compat relations must join two different keys')
+            if not isinstance(pairs, (list, tuple)):
+                raise ValueError('compat values must be lists or tuples')
+            if len(pairs) > MAX_COMPAT_PAIRS:
+                raise ValueError(
+                    'compat relations may list at most %d pairs'
+                    % MAX_COMPAT_PAIRS
+                )
+            known_consumer = {'current', 'target'}
+            known_provider = {'current', 'target'}
+            if bodies[consumer][1] is not None:
+                known_consumer.add('bridge')
+            if bodies[provider][1] is not None:
+                known_provider.add('bridge')
+            allowed = set()
+            for pair in pairs:
+                if not isinstance(pair, tuple) or len(pair) != 2:
+                    raise ValueError(
+                        'compat pairs must be (consumer_phase, provider_phase)'
+                    )
+                consumer_phase, provider_phase = pair
+                if not isinstance(consumer_phase, str) or not isinstance(
+                        provider_phase, str):
+                    raise ValueError('compat phases must be nonempty strings')
+                if consumer_phase not in known_consumer \
+                        or provider_phase not in known_provider:
+                    raise ValueError(
+                        'compat pair references an unavailable phase'
+                    )
+                if (consumer_phase, provider_phase) in allowed:
+                    raise ValueError('compat pairs must be distinct')
+                allowed.add((consumer_phase, provider_phase))
+            edges[(consumer, provider)] = frozenset(allowed)
+        return tuple(sorted(bodies)), bodies, edges
+
+    def _validate_windows(self, windows, keys):
+        if not isinstance(windows, (list, tuple)):
+            raise ValueError('windows must be a list or tuple')
+        if not 1 <= len(windows) <= MAX_ROLLOUT_WINDOWS:
+            raise ValueError(
+                'windows must contain between 1 and %d entries'
+                % MAX_ROLLOUT_WINDOWS
+            )
+        known = set(keys)
+        defs = []
+        for offset, entry in enumerate(windows):
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(
+                    'each window must be a (limit, eligible_keys) pair'
+                )
+            limit, eligible = entry
+            if type(limit) is not int or not 1 <= limit <= MAX_WINDOW_LIMIT:
+                raise ValueError(
+                    'window limits must be integers in [1, %d]'
+                    % MAX_WINDOW_LIMIT
+                )
+            if not isinstance(eligible, (list, tuple)):
+                raise ValueError('eligible_keys must be a list or tuple')
+            if any(not isinstance(key, str) or key not in known
+                   for key in eligible):
+                raise ValueError('eligible_keys must name managed keys')
+            if len(set(eligible)) != len(eligible):
+                raise ValueError('eligible_keys must be distinct')
+            defs.append(_PlanWindow(offset + 1, limit, frozenset(eligible)))
+        return defs
+
+    def _read_current(self, keys, bodies):
+        db = self._connect()
+        try:
+            rows = dict(
+                db.execute(
+                    'SELECT key, body FROM objects WHERE key IN (%s)'
+                    % ','.join('?' for _ in keys),
+                    keys,
+                ).fetchall()
+            )
+        finally:
+            db.close()
+        current = {}
+        for key in keys:
+            if key not in rows:
+                raise ValueError('key %r is not in the committed catalog' % key)
+            body = bytes(rows[key])
+            target, bridge = bodies[key]
+            if body == target:
+                raise ValueError(
+                    'key %r already holds its target body' % key
+                )
+            if bridge is not None and body == bridge:
+                raise ValueError(
+                    'key %r current body equals its bridge body' % key
+                )
+            if target == bridge:
+                raise ValueError('key %r bridge equals its target body' % key)
+            current[key] = 'current'
+        return current
+
+    def _next_phase_options(self, key, phase, bodies):
+        if phase == 'current':
+            options = ['target']
+            if bodies[key][1] is not None:
+                options.insert(0, 'bridge')
+            return options
+        if phase == 'bridge':
+            return ['target']
+        return []
+
+    @staticmethod
+    def _pair_ok(edges, consumer, consumer_phase, provider, provider_phase):
+        allowed = edges.get((consumer, provider))
+        return allowed is None or (consumer_phase, provider_phase) in allowed
+
+    def _stationary_ok(self, state, edges):
+        for consumer, provider in edges:
+            if not self._pair_ok(
+                edges, consumer, state[consumer], provider, state[provider]
+            ):
+                return False
+        return True
+
+    def _window_ok(self, before, after, assignment, edges):
+        moved = set(assignment)
+        for consumer, provider in edges:
+            consumer_phases = {after[consumer]}
+            if consumer in moved:
+                consumer_phases.add(before[consumer])
+            provider_phases = {after[provider]}
+            if provider in moved:
+                provider_phases.add(before[provider])
+            for consumer_phase in consumer_phases:
+                for provider_phase in provider_phases:
+                    if not self._pair_ok(
+                        edges, consumer, consumer_phase,
+                        provider, provider_phase,
+                    ):
+                        return False
+        return True
+
+    def _window_assignments(self, definition, state, bodies, keys, edges):
+        """Enumerate compatible move sets for one window."""
+        eligible = [
+            key for key in keys
+            if key in definition.eligible and state[key] != 'target'
+        ]
+        eligible.sort()
+        out = []
+
+        def emit(assignment):
+            if not assignment:
+                after = state
+            else:
+                after = dict(state)
+                after.update(assignment)
+                if not self._window_ok(state, after, assignment, edges):
+                    return
+            if not self._stationary_ok(after, edges):
+                return
+            out.append((dict(assignment), after))
+
+        def walk(pos, assignment):
+            if len(assignment) > definition.limit:
+                return
+            if pos == len(eligible):
+                emit(assignment)
+                return
+            # Leave this key where it is.
+            walk(pos + 1, assignment)
+            key = eligible[pos]
+            for phase in self._next_phase_options(key, state[key], bodies):
+                assignment[key] = phase
+                walk(pos + 1, assignment)
+                del assignment[key]
+
+        walk(0, {})
+        return out
+
+    def _search(self, keys, bodies, current, edges, window_defs):
+        """Depth-first search with state memoization over ordered windows."""
+        memo = {}
+
+        def feasible(pos, state):
+            remaining = window_defs[pos:]
+            if not remaining:
+                return all(state[key] == 'target' for key in keys)
+            capacity = sum(definition.limit for definition in remaining)
+            moving = [key for key in keys if state[key] != 'target']
+            if len(moving) > capacity:
+                return False
+            for key in moving:
+                if not any(
+                    key in definition.eligible for definition in remaining
+                ):
+                    return False
+            return True
+
+        def solve(pos, state):
+            if pos == len(window_defs):
+                if all(state[key] == 'target' for key in keys):
+                    return {}
+                return None
+            if not feasible(pos, state):
+                memo[(pos, tuple(state[key] for key in keys))] = None
+                return None
+            marker = (pos, tuple(state[key] for key in keys))
+            if marker in memo:
+                return memo[marker]
+            definition = window_defs[pos]
+            for assignment, after in self._window_assignments(
+                definition, state, bodies, keys, edges
+            ):
+                tail = solve(pos + 1, after)
+                if tail is not None:
+                    combined = dict(tail)
+                    combined[definition.index] = assignment
+                    memo[marker] = combined
+                    return combined
+            memo[marker] = None
+            return None
+
+        return solve(0, dict(current))
+
+    # -- execution -------------------------------------------------------
+
+    def _next_window_index(self):
+        state = self._rollout
+        for index, changes in enumerate(state['windows'], 1):
+            if changes and index not in state['advanced']:
+                return index
+        return None
+
+    def _validate_running(self, running):
+        state = self._rollout
+        if not isinstance(running, dict):
+            raise ValueError('running must be a dict')
+        if set(running) != set(state['keys']):
+            raise ValueError('running must report exactly the rollout keys')
+        for key in state['keys']:
+            target, bridge = state['bodies'][key]
+            phases = {'current', 'target'}
+            if bridge is not None:
+                phases.add('bridge')
+            report = running[key]
+            if not isinstance(report, (list, tuple)):
+                raise ValueError('running values must be lists or tuples')
+            if not 1 <= len(report) <= MAX_RUNNING_PHASES:
+                raise ValueError(
+                    'running values must hold between 1 and %d phases'
+                    % MAX_RUNNING_PHASES
+                )
+            if any(not isinstance(phase, str) for phase in report):
+                raise ValueError('running phases must be strings')
+            if len(set(report)) != len(report):
+                raise ValueError('running phases must be distinct')
+            for phase in report:
+                if phase not in phases:
+                    raise ValueError(
+                        'running reports an unavailable phase for %r' % key
+                    )
+                if phase != 'current' and phase not in state['committed'].get(
+                        key, set()):
+                    raise ValueError(
+                        'running reports phase %r that this rollout has not '
+                        'published for %r' % (phase, key)
+                    )
+        return {key: tuple(running[key]) for key in state['keys']}
+
+    def _validate_window_argument(self, window):
+        if type(window) is not int:
+            raise ValueError('window must be an integer')
+        expected = self._next_window_index()
+        if expected is None or window != expected:
+            raise ValueError('window must be the next non-empty window')
+
+    def _catalog_phases(self, keys):
+        db = self._connect()
+        try:
+            rows = dict(
+                db.execute(
+                    'SELECT key, body FROM objects WHERE key IN (%s)'
+                    % ','.join('?' for _ in keys),
+                    tuple(keys),
+                ).fetchall()
+            )
+        finally:
+            db.close()
+        state = self._rollout
+        phases = {}
+        for key in keys:
+            body = rows.get(key)
+            if body is None:
+                raise ValueError('rollout key %r is missing from the catalog' % key)
+            phases[key] = self._phase_of_body(state['bodies'], key, bytes(body))
+        return phases
+
+    def _unsafe_pair(self, possible, edges, window):
+        for consumer, provider in edges:
+            consumer_phases = sorted(possible[consumer])
+            provider_phases = sorted(possible[provider])
+            for consumer_phase in consumer_phases:
+                for provider_phase in provider_phases:
+                    if not self._pair_ok(
+                        edges, consumer, consumer_phase,
+                        provider, provider_phase,
+                    ):
+                        return (
+                            consumer, consumer_phase,
+                            provider, provider_phase,
+                        )
+        return None
+
+    def advance_rollout(self, window, running):
+        self._require_active()
+        state = self._rollout
+        if state is None:
+            raise ValueError('no active rollout plan')
+        self._validate_window_argument(window)
+        reports = self._validate_running(running)
+        changes = dict(state['plans'][window])
+        if not changes:
+            raise ValueError('window must be the next non-empty window')
+
+        catalog_phases = self._catalog_phases(
+            sorted(state['keys'])
+        )
+        possible = {}
+        for key in state['keys']:
+            phases = set(reports[key])
+            phases.add(catalog_phases[key])
+            if key in changes:
+                phases.add(changes[key])
+            possible[key] = phases
+        unsafe = self._unsafe_pair(possible, state['edges'], window)
+        if unsafe is not None:
+            consumer, consumer_phase, provider, provider_phase = unsafe
+            raise RolloutUnsafe(
+                window, consumer, provider, consumer_phase, provider_phase
+            )
+
+        bodies = {
+            key: self._phase_bodies(key, phase)
+            for key, phase in changes.items()
+        }
+        new_revision, effective = self._publish_locked(bodies, protected=set())
+        self._revision = new_revision
+        if effective:
+            self._note_published(effective.keys())
+
+        state['advanced'].add(window)
+        for key, phase in changes.items():
+            state['committed'].setdefault(key, set()).add(phase)
+        return new_revision
+
+    def _all_windows_published(self):
+        state = self._rollout
+        return all(
+            not changes or index in state['advanced']
+            for index, changes in enumerate(state['windows'], 1)
+        )
+
+    def finish_rollout(self, running):
+        self._require_active()
+        state = self._rollout
+        if state is None:
+            raise ValueError('no active rollout plan')
+        reports = self._validate_running(running)
+        if not self._all_windows_published():
+            return False
+        if any(set(reports[key]) != {'target'} for key in state['keys']):
+            return False
+        self._rollout = None
+        return True

@@ -11,6 +11,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -m unittest -v
 .venv/bin/python demo.py
+.venv/bin/python demo_rollout.py
 ```
 
 ```text
@@ -330,3 +331,145 @@ On success, or when the reader is closed, the ticket is released and every
 staging artifact for it is removed; the target's own SQLite and WAL files
 never count toward staging.
 
+
+## Rolling a batch of configs through maintenance windows
+
+`RollingCatalogReader(path, max_keys=..., retained_limit=..., export_limit=..., staging_dir=...)`
+keeps every read-group, publish, export and import behaviour of
+`ImportingCatalogReader`, and adds a checked multi-window rollout for one
+batch of related configs. Each key has a committed `current` body, an
+optional `bridge` body, and a `target` body; a directed `compat` fact lists
+the phase pairs that may run at the same time.
+
+`plan_rollout(specs, compat, windows)` searches for a complete arrangement
+without writing anything, and returns one tuple per window, each a tuple of
+`(key, phase)` pairs in key order (an empty tuple for a window that writes
+nothing). `windows` is a list of `(limit, eligible_keys)` slots; a window may
+switch only its eligible keys, at most `limit` of them. A plan is registered
+on the instance, and a second plan is refused while it is active. If no
+arrangement exists, `RolloutNoPlan` is raised and the catalog is untouched,
+so the same instance can be replanned with different inputs.
+
+`advance_rollout(window, running)` accepts only the next non-empty window's
+integer index. `running` reports the phases still possibly running for every
+participating key; `current` may be reported, other phases must already have
+been published by this rollout. Before committing, the union of the reported
+phases, the currently published phase, and the phase about to be published is
+re-checked against every relation, with both ends considered at once. An
+incompatible pair raises `RolloutUnsafe`, whose `window`, `consumer`,
+`provider`, `consumer_phase` and `provider_phase` attributes identify one
+real offending combination. A pass publishes all of the window's bodies in
+one ordinary catalog publish (same retention budget, 100 ms write-lock wait,
+and failure semantics), then returns the new `revision`.
+
+`finish_rollout(running)` returns `True` and ends the arrangement once every
+non-empty window is published and every report is only `target`; otherwise it
+returns `False` and the plan stays active, still protecting its keys.
+
+While a plan is active, an ordinary `publish`, a confirmed-export
+`retire_exported`, or a verified `install_import` that would really change any
+participating key raises `RolloutProtected` (with the sorted affected keys in
+`.keys`) inside the same transaction and commits nothing; identical
+re-publishes and unrelated keys keep their usual behaviour. A failed window
+rolls back bodies, revision, group progress and that window's progress, so the
+same window index and a fresh report can be retried.
+
+### A runnable rollout example
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from batch_read import RollingCatalogReader, RolloutUnsafe
+
+
+async def main():
+    with TemporaryDirectory() as tmp:
+        staging = Path(tmp) / 'staging'
+        staging.mkdir()
+        reader = RollingCatalogReader(
+            Path(tmp) / 'catalog.sqlite',
+            max_keys=4, retained_limit=1024, export_limit=1 << 20,
+            staging_dir=staging,
+        )
+        reader.publish({
+            'edge/client': b'client-v1',
+            'edge/provider': b'provider-v1',
+            'edge/audit': b'audit-v1',
+        })
+        specs = {
+            'edge/client': {'target': b'client-v2', 'bridge': b'client-br'},
+            'edge/provider': {'target': b'provider-v2'},
+            'edge/audit': {'target': b'audit-v2'},
+        }
+        compat = {
+            ('edge/client', 'edge/provider'): [
+                ('current', 'current'), ('bridge', 'current'),
+                ('bridge', 'target'), ('target', 'target'),
+            ]
+        }
+        windows = [
+            (1, ['edge/client', 'edge/audit']),
+            (2, ['edge/client', 'edge/provider']),
+            (3, ['edge/client']),
+            (4, ['edge/audit']),
+        ]
+
+        plan = reader.plan_rollout(specs, compat, windows)
+        print(plan)
+        # ((('edge/client', 'bridge'),), (('edge/provider', 'target'),), ...)
+
+        reader.advance_rollout(1, {
+            'edge/client': ['current'],
+            'edge/provider': ['current'],
+            'edge/audit': ['current'],
+        })
+
+        # Still-running old client: this window cannot be published yet.
+        try:
+            reader.advance_rollout(2, {
+                'edge/client': ['current', 'bridge'],
+                'edge/provider': ['current'],
+                'edge/audit': ['current'],
+            })
+        except RolloutUnsafe as error:
+            print(error.consumer, error.consumer_phase,
+                  error.provider, error.provider_phase)
+
+        # Once the report shows only the bridge body, retry the same window.
+        reader.advance_rollout(2, {
+            'edge/client': ['bridge'],
+            'edge/provider': ['current'],
+            'edge/audit': ['current'],
+        })
+        reader.advance_rollout(3, {
+            'edge/client': ['bridge'],
+            'edge/provider': ['target'],
+            'edge/audit': ['current'],
+        })
+        reader.advance_rollout(4, {
+            'edge/client': ['target'],
+            'edge/provider': ['target'],
+            'edge/audit': ['current'],
+        })
+        print(reader.finish_rollout({
+            'edge/client': ['target'],
+            'edge/provider': ['target'],
+            'edge/audit': ['target'],
+        }))
+        reader.close()
+
+
+asyncio.run(main())
+```
+
+```text
+((('edge/client', 'bridge'),), (('edge/provider', 'target'),), (('edge/client', 'target'),), (('edge/audit', 'target'),))
+edge/client current edge/provider target
+True
+```
+
+A plan lives only in the coordinating instance and never across `close()`. A
+reopened reader works from the committed catalog, so before planning again
+confirm that every process has converged to the currently published bodies.

@@ -12,6 +12,7 @@ python3 -m venv .venv
 .venv/bin/python -m unittest -v
 .venv/bin/python demo.py
 .venv/bin/python demo_rollout.py
+.venv/bin/python demo_handoff.py
 ```
 
 ```text
@@ -473,3 +474,132 @@ True
 A plan lives only in the coordinating instance and never across `close()`. A
 reopened reader works from the committed catalog, so before planning again
 confirm that every process has converged to the currently published bodies.
+
+## Carrying one export on three volumes
+
+A full `catalog-v1` file must sometimes cross an air gap on three independent
+offline volumes. Each volume is too small to hold the whole file, one volume
+may be unreadable after transport, or may return a same-length but corrupted
+file. `handoff_store` seals one export across three directories, opens a
+degraded reader that tolerates exactly one faulty volume, and repairs the
+faulty volume from the other two.
+
+`seal_handoff(volume_dirs, source, *, export_id, source_revision, sha256)`
+returns the `manifest` as `bytes`. Keep the manifest with the digest the source
+already gave you, separately from the volumes. `source` is a one-pass object
+closed by the caller whose only surface is `read(n)` (`1..128 KiB`, short reads
+allowed, empty bytes at EOF). The header identity and the SHA-256 are checked
+while streaming; illegal parameters, a bad header, or an over-long input raise
+`ValueError`, and a legal but mismatched digest raises
+`HandoffDigestMismatch`.
+
+The seal writes a zero-padded, byte-interleaved split plus a parity volume, so
+every volume holds `ceil(B / 2)` bytes and any two reconstruct the original
+byte stream. When `seal_handoff` returns, all three volumes exist and
+`manifest` describes the original length and digest together with each
+volume's length and digest. A failed seal cleans up everything it created.
+
+`open_handoff(volume_dirs, manifest, *, sha256)` returns a binary reader
+usable as a context manager. It first identifies every whole volume that is
+missing, unreadable, or whose content (even at unchanged length) does not
+match the manifest, exposed as `reader.bad_volumes` in ascending order. With
+zero or one faulty volume it yields a stream byte-for-byte identical to the
+original — same ordering, same final partial read, same digest. Two or more
+faults raise `HandoffUnavailable`, whose `.bad_volumes` still reports the
+actual faults, without opening a stream. A real I/O error during reading
+propagates to the caller, who can re-open to re-check; leaving the context
+closes the handles and reading never modifies a volume.
+
+`repair_handoff(volume_dirs, manifest, volume, *, sha256)` rebuilds one volume
+while the other two are intact (`volume` is `0`, `1`, or `2`; booleans are
+rejected). It returns `(volume, size, digest)` describing the repaired file,
+and may be called repeatedly on an already-valid volume with the same result.
+If the other volumes are faulty it raises `HandoffUnavailable` reporting the
+faults actually seen. The result must match the original manifest, so later
+readers can keep using that same manifest and the repaired volume without this
+process. A repair writes through one temporary file in the target directory
+(no more than one target-volume in size), verifies it, and only then replaces
+the target. A write failure propagates while keeping the old bytes (or the
+"missing" state), removing the temporary output, and leaving the other two
+volumes untouched.
+
+```python
+import asyncio
+from pathlib import Path
+
+from batch_read import ExportingCatalogReader, ImportingCatalogReader
+from handoff_store import open_handoff, repair_handoff, seal_handoff
+
+
+class FileSource:
+    def __init__(self, path):
+        self._stream = open(path, 'rb')
+
+    def read(self, n):
+        return self._stream.read(min(n, 4096))
+
+    def close(self):
+        self._stream.close()
+
+
+async def main():
+    writer = ExportingCatalogReader(
+        Path('source.sqlite'), max_keys=4, retained_limit=1024,
+        export_limit=1 << 20,
+    )
+    writer.publish({'edge/a': b'aaa', 'edge/b': b'bbbb', 'edge/c': b'cc'})
+    export_id, revision = writer.begin_export('edge/', 'edge0')
+    digest = writer.write_export(export_id, Path('edge.dump'))
+    writer.close()
+
+    volumes = [Path('volume-%d' % index) for index in range(3)]
+    for directory in volumes:
+        directory.mkdir()
+    source = FileSource('edge.dump')
+    try:
+        manifest = seal_handoff(
+            volumes, source,
+            export_id=export_id, source_revision=revision, sha256=digest,
+        )
+    finally:
+        source.close()
+
+    # Volume 1 is lost in transit.  The recovered bytes feed the existing
+    # receiving flow directly: open_handoff's reader is the stage_import source.
+    lost = volumes[1] / 'catalog.handoff'
+    lost.unlink()
+    staging = Path('staging')
+    staging.mkdir(exist_ok=True)
+    target = ImportingCatalogReader(
+        Path('target.sqlite'), max_keys=4, retained_limit=1024,
+        export_limit=1 << 20, staging_dir=staging,
+    )
+    ticket = target.open_import('edge/', 'edge0')
+    with open_handoff(volumes, manifest, sha256=digest) as reader:
+        print(reader.bad_volumes)               # (1,)
+        target.stage_import(ticket, reader, export_id, revision, digest)
+    print(target.install_import(ticket))        # (1, (...))
+    target.close()
+
+    # Ops prepares a fresh, empty directory for the lost volume first, then
+    # repairs it from the two intact volumes.
+    print(repair_handoff(volumes, manifest, 1, sha256=digest))
+
+
+asyncio.run(main())
+```
+
+```text
+(1,)
+(1, (('edge/a', 'installed'), ('edge/b', 'installed'), ('edge/c', 'installed')))
+(1, 43, '37889618c91f03813adc26a6543695a0a28b28180e1d02a063cbedb8fdd9df14')
+```
+
+Prepare a new empty volume directory before calling `repair_handoff`: the
+repair only writes into the target directory and never creates it. The three
+directories must already exist and are expected to be empty when you seal.
+After a repair the same manifest keeps working, so a later leg that loses a
+*different* volume reads and repairs just the same. `demo_handoff.py` runs the
+whole sequence, and `test_handoff_acceptance.py` exercises the failure
+scenarios and measures peak RSS on a 30+ MiB stream.
+

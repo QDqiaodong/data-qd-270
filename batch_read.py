@@ -11,6 +11,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -36,6 +37,15 @@ MAX_IMPORT_LINE_BYTES = 90 * 1024
 MAX_IMPORT_READ_BYTES = 128 * 1024
 MAX_IMPORT_REVISION = 2 ** 63 - 1
 _IMPORT_STAGING_HEADROOM = 16 * 1024 * 1024
+
+# Scoped (multi-region) handover limits.  The new interval endpoints are
+# shorter than catalog keys; every captured key still follows the receiving
+# key/body limits above.
+MAX_SCOPE_RANGES = 8
+MAX_SCOPE_ENDPOINT_BYTES = 64
+MAX_SCOPE_PROOF_BYTES = 48 * 1024
+SCOPE_CHECKPOINT_FORMAT = 'scoped-catalog-checkpoint-v1'
+SCOPE_PROOF_FORMAT = 'scoped-catalog-proof-v1'
 
 
 class ReadFull(Exception):
@@ -74,6 +84,16 @@ class ImportFormatError(Exception):
 
 class ImportDigestMismatch(Exception):
     """Raised when a fully read handover stream fails its SHA-256 check."""
+
+
+class ScopeProofError(Exception):
+    """Raised when a scoped slice fails verification against the trusted checkpoint.
+
+    This covers wrong range combinations, identity mismatch, missing segments
+    or records, substituted bodies, and proofs that do not reconstruct the
+    checkpoint commitment.  Wire-format violations still raise
+    :class:`ImportFormatError`.
+    """
 
 
 class ImportCapacity(Exception):
@@ -886,8 +906,25 @@ class ExportingCatalogReader(CatalogBatchReader):
             db.execute(
                 'CREATE TABLE IF NOT EXISTS _exports ('
                 'export_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, '
-                'confirmed INTEGER NOT NULL, last_digest TEXT)'
+                'confirmed INTEGER NOT NULL, last_digest TEXT, '
+                'range_start TEXT, range_stop TEXT)'
             )
+            # Databases created by the earlier release lack the exact captured
+            # interval columns.  Existing registration rows stay NULL: the
+            # ordinary export/delivery/confirmation/retirement flow keeps
+            # working, while the scoped commitment and slice APIs reject them
+            # with ValueError.
+            export_columns = {
+                row[1] for row in db.execute('PRAGMA table_info(_exports)')
+            }
+            if 'range_start' not in export_columns:
+                db.execute(
+                    'ALTER TABLE _exports ADD COLUMN range_start TEXT'
+                )
+            if 'range_stop' not in export_columns:
+                db.execute(
+                    'ALTER TABLE _exports ADD COLUMN range_stop TEXT'
+                )
             db.execute(
                 'CREATE TABLE IF NOT EXISTS _export_items ('
                 'export_id TEXT NOT NULL, key TEXT NOT NULL, '
@@ -1061,9 +1098,10 @@ class ExportingCatalogReader(CatalogBatchReader):
             )
 
             db.execute(
-                'INSERT INTO _exports(export_id, revision, confirmed, last_digest) '
-                'VALUES(?, ?, 0, NULL)',
-                (export_id, revision),
+                'INSERT INTO _exports(export_id, revision, confirmed, '
+                'last_digest, range_start, range_stop) '
+                'VALUES(?, ?, 0, NULL, ?, ?)',
+                (export_id, revision, start, stop),
             )
             # Items reference the repaired current incarnations, in key
             # order.  The bodies themselves stay in the shared blob store.
@@ -1549,6 +1587,7 @@ class ImportingCatalogReader(ExportingCatalogReader):
         ticket = 'import-%d' % self._ticket_seq
         self._ticket = {
             'ticket': ticket,
+            'kind': 'single',
             'start': start,
             'stop': stop,
             'scoped': scoped,
@@ -1621,6 +1660,10 @@ class ImportingCatalogReader(ExportingCatalogReader):
     def stage_import(self, ticket, source, export_id, source_revision, sha256):
         self._require_active()
         state = self._require_ticket(ticket)
+        if state.get('kind') == 'scope':
+            raise ValueError(
+                'scope ticket requires stage_scope_import with the whole part group'
+            )
         if state['verified']:
             raise ValueError('ticket already verified; open a new import')
         self._validate_identity(export_id, source_revision, sha256)
@@ -2528,3 +2571,1000 @@ class RollingCatalogReader(ImportingCatalogReader):
             return False
         self._rollout = None
         return True
+
+
+# -- Scoped multi-region handover -----------------------------------------
+#
+# A trusted out-of-band channel carries one small checkpoint:
+# ``(export_id, revision, registration_start, registration_stop, root)``.
+# ``root`` is a SHA-256 commitment to the export identity, its revision, the
+# exact captured interval and the ordered ``(key, raw body)`` records of the
+# whole registration interval.  Each relay slice ships only the records of one
+# requested sub-interval plus a compact Merkle range proof (a handful of
+# digests, never out-of-range bodies).  The receiver reconstructs the
+# checkpoint tree root from the slice records and the proof frontier, so a
+# deleted line, a swapped body, or another range's genuine slice cannot pass.
+
+_SCOPE_EMPTY_MERKLE = hashlib.sha256(b'scope-merkle-empty-v1').digest()
+
+
+def _scope_validate_endpoint(value):
+    if not isinstance(value, str):
+        raise ValueError(
+            'interval endpoints must be strings of 1..%d UTF-8 bytes'
+            % MAX_SCOPE_ENDPOINT_BYTES
+        )
+    size = len(value.encode('utf-8'))
+    if not 1 <= size <= MAX_SCOPE_ENDPOINT_BYTES:
+        raise ValueError(
+            'interval endpoints must be 1..%d UTF-8 bytes (got %d)'
+            % (MAX_SCOPE_ENDPOINT_BYTES, size)
+        )
+
+
+def _scope_validate_range(start, stop):
+    _scope_validate_endpoint(start)
+    _scope_validate_endpoint(stop)
+    if not start < stop:
+        raise ValueError('require start < stop in Python string order')
+
+
+def _scope_valid_root(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in '0123456789abcdef' for char in value)
+    )
+
+
+def _scope_leaf_digest(key, body):
+    """Commit to one ordered record: the UTF-8 key and the raw body bytes."""
+    key_bytes = key.encode('utf-8')
+    digest = hashlib.sha256()
+    digest.update(b'scope-leaf-v1')
+    digest.update(len(key_bytes).to_bytes(4, 'big'))
+    digest.update(key_bytes)
+    digest.update(len(body).to_bytes(8, 'big'))
+    digest.update(body)
+    return digest.digest()
+
+
+def _scope_build_tree(leaves):
+    """Build the deterministic floor-split segment Merkle tree.
+
+    Returns ``(root_digest, nodes)`` where ``nodes[(lo, hi)]`` is the digest
+    of the tree node covering global leaf indices ``[lo, hi)``.
+    """
+    nodes = {}
+    if not leaves:
+        return _SCOPE_EMPTY_MERKLE, nodes
+
+    def build(lo, hi):
+        if hi - lo == 1:
+            digest = leaves[lo]
+        else:
+            mid = (lo + hi) // 2
+            digest = hashlib.sha256(
+                b'scope-node-v1' + build(lo, mid) + build(mid, hi)
+            ).digest()
+        nodes[(lo, hi)] = digest
+        return digest
+
+    return build(0, len(leaves)), nodes
+
+
+def _scope_range_aux(nodes, n, lo, hi):
+    """Frontier node hashes a verifier needs outside leaf span ``[lo, hi)``.
+
+    The walk stops at the maximal tree nodes disjoint from the span; their
+    hashes are the only auxiliary data.  For an empty span ``lo == hi`` the
+    single root node is the frontier (the proof still carries the split index).
+    """
+    aux = []
+
+    def walk(node_lo, node_hi):
+        if max(node_lo, lo) >= min(node_hi, hi):
+            aux.append([node_lo, node_hi, nodes[(node_lo, node_hi)].hex()])
+            return
+        if lo <= node_lo and node_hi <= hi:
+            # Every leaf of this node is present in the slice file.
+            return
+        mid = (node_lo + node_hi) // 2
+        walk(node_lo, mid)
+        walk(mid, node_hi)
+
+    if n:
+        walk(0, n)
+    return aux
+
+
+def _scope_checkpoint_root_hex(export_id, revision, reg_start, reg_stop,
+                               merkle_root):
+    envelope = json.dumps(
+        [SCOPE_CHECKPOINT_FORMAT, export_id, revision, reg_start, reg_stop],
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    return hashlib.sha256(
+        b'scope-checkpoint-root-v1\n' + envelope + b'\n' + merkle_root
+    ).hexdigest()
+
+
+def _scope_encode_proof(document, checkpoint_root_hex):
+    """Seal a proof document with a keyed tag bound to the trusted root."""
+    canonical = json.dumps(
+        document, sort_keys=True, separators=(',', ':'), ensure_ascii=False
+    ).encode('utf-8')
+    tag = hmac.new(
+        bytes.fromhex(checkpoint_root_hex), canonical, hashlib.sha256
+    ).hexdigest()
+    sealed = dict(document)
+    sealed['tag'] = tag
+    return json.dumps(
+        sealed, ensure_ascii=False, separators=(',', ':')
+    ).encode('utf-8')
+
+
+def _scope_verify_proof(proof, *, checkpoint, part_range, leaves):
+    """Verify one slice proof against the trusted checkpoint.
+
+    ``leaves`` are the leaf digests recomputed from the staged slice records
+    in ascending key order.  Raises :class:`ScopeProofError` on any semantic
+    or cryptographic failure.
+    """
+    cp_eid, cp_revision, cp_start, cp_stop, cp_root = checkpoint
+    if not isinstance(proof, bytes):
+        raise ScopeProofError('proof must be bytes')
+    if len(proof) > MAX_SCOPE_PROOF_BYTES:
+        raise ScopeProofError(
+            'proof exceeds the %d-byte limit' % MAX_SCOPE_PROOF_BYTES
+        )
+    try:
+        document = json.loads(proof.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ScopeProofError('proof is not a valid JSON document: %s' % error)
+    if not isinstance(document, dict) or document.get('fmt') != SCOPE_PROOF_FORMAT:
+        raise ScopeProofError('proof has an unknown format')
+
+    tag = document.get('tag')
+    if (
+        not isinstance(tag, str)
+        or len(tag) != 64
+        or any(char not in '0123456789abcdef' for char in tag)
+    ):
+        raise ScopeProofError('proof is missing a valid authentication tag')
+    untagged = {key: value for key, value in document.items() if key != 'tag'}
+    canonical = json.dumps(
+        untagged, sort_keys=True, separators=(',', ':'), ensure_ascii=False
+    ).encode('utf-8')
+    expected_tag = hmac.new(
+        bytes.fromhex(cp_root), canonical, hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ScopeProofError(
+            'proof authentication tag does not match the trusted checkpoint'
+        )
+
+    if document.get('eid') != cp_eid or type(document.get('rev')) is not int \
+            or document['rev'] != cp_revision:
+        raise ScopeProofError(
+            'proof identity does not match the checkpoint export identity'
+        )
+    registration = document.get('reg')
+    if (
+        not isinstance(registration, list)
+        or len(registration) != 2
+        or registration[0] != cp_start
+        or registration[1] != cp_stop
+    ):
+        raise ScopeProofError(
+            'proof registration interval does not match the checkpoint'
+        )
+    claimed = document.get('rng')
+    if (
+        not isinstance(claimed, list)
+        or len(claimed) != 2
+        or claimed[0] != part_range[0]
+        or claimed[1] != part_range[1]
+    ):
+        raise ScopeProofError(
+            'proof range %r does not match the requested segment %r'
+            % (claimed, part_range)
+        )
+
+    n = document.get('n')
+    lo = document.get('lo')
+    hi = document.get('hi')
+    if type(n) is not int or type(lo) is not int or type(hi) is not int \
+            or not (0 <= lo <= hi <= n):
+        raise ScopeProofError('proof carries invalid leaf indices')
+    if hi - lo != len(leaves):
+        raise ScopeProofError(
+            'proof leaf span [%d,%d) does not match %d received records'
+            % (lo, hi, len(leaves))
+        )
+
+    aux_raw = document.get('aux')
+    if not isinstance(aux_raw, list):
+        raise ScopeProofError('proof auxiliary structure is invalid')
+    aux = {}
+    for entry in aux_raw:
+        if not isinstance(entry, list) or len(entry) != 3:
+            raise ScopeProofError('proof auxiliary entry is invalid')
+        node_lo, node_hi, digest_hex = entry
+        if (
+            type(node_lo) is not int
+            or type(node_hi) is not int
+            or not (0 <= node_lo < node_hi <= n)
+        ):
+            raise ScopeProofError('proof auxiliary interval is invalid')
+        if (
+            not isinstance(digest_hex, str)
+            or len(digest_hex) != 64
+            or any(char not in '0123456789abcdef' for char in digest_hex)
+        ):
+            raise ScopeProofError('proof auxiliary digest is invalid')
+        interval = (node_lo, node_hi)
+        if interval in aux:
+            raise ScopeProofError('proof repeats an auxiliary interval')
+        aux[interval] = bytes.fromhex(digest_hex)
+
+    if n == 0:
+        if lo != 0 or hi != 0 or leaves:
+            raise ScopeProofError('empty-tree proof indices are invalid')
+        merkle_root = _SCOPE_EMPTY_MERKLE
+    else:
+        used = set()
+        position = 0
+
+        def reconstruct(node_lo, node_hi):
+            nonlocal position
+            # No overlap with the claimed leaf span: take the authenticated
+            # frontier hash supplied by the proof.
+            if max(node_lo, lo) >= min(node_hi, hi):
+                digest = aux.get((node_lo, node_hi))
+                if digest is None:
+                    raise ScopeProofError(
+                        'proof is missing frontier node [%d,%d)'
+                        % (node_lo, node_hi)
+                    )
+                used.add((node_lo, node_hi))
+                return digest
+            if lo <= node_lo and node_hi <= hi:
+                if node_hi - node_lo == 1:
+                    if position >= len(leaves) or node_lo != lo + position:
+                        raise ScopeProofError('proof leaf positioning is invalid')
+                    digest = leaves[position]
+                    position += 1
+                    return digest
+                mid = (node_lo + node_hi) // 2
+                return hashlib.sha256(
+                    b'scope-node-v1'
+                    + reconstruct(node_lo, mid)
+                    + reconstruct(mid, node_hi)
+                ).digest()
+            mid = (node_lo + node_hi) // 2
+            return hashlib.sha256(
+                b'scope-node-v1'
+                + reconstruct(node_lo, mid)
+                + reconstruct(mid, node_hi)
+            ).digest()
+
+        merkle_root = reconstruct(0, n)
+        if position != len(leaves):
+            raise ScopeProofError('proof did not consume every received record')
+        if used != set(aux):
+            raise ScopeProofError('proof auxiliary coverage is inconsistent')
+
+    expected_root = _scope_checkpoint_root_hex(
+        cp_eid, cp_revision, cp_start, cp_stop, merkle_root
+    )
+    if not hmac.compare_digest(expected_root, cp_root):
+        raise ScopeProofError(
+            'slice records do not reconstruct the trusted checkpoint root'
+        )
+
+
+class ScopedCatalogReader(RollingCatalogReader):
+    """Catalog reader for independently verified multi-region handovers.
+
+    The source side registers one ordinary durable export over an interval and
+    can hand out a tiny trusted checkpoint (:meth:`export_checkpoint`) plus
+    per-region catalog-v1 slice files with compact Merkle range proofs
+    (:meth:`write_scope_slice`).  The receiving side fixes the exact regions
+    with :meth:`open_scope_import`, receives the whole group of slices through
+    :meth:`stage_scope_import`, and installs the verified union with the
+    inherited :meth:`install_import` (one transaction, one revision bump).
+
+    The scope ticket shares the single receiving slot with the original
+    :meth:`ImportingCatalogReader.open_import` ticket; ``drop_import`` and
+    ``close`` release either kind.
+    """
+
+    # -- source side: registration with an exact captured interval --------
+
+    def begin_export(self, start, stop):
+        # The new capability tightens endpoint bounds without changing the
+        # registration, billing or return semantics of the base method.
+        _scope_validate_range(start, stop)
+        return super().begin_export(start, stop)
+
+    def _scope_read_registration(self, db, export_id):
+        row = db.execute(
+            'SELECT revision, confirmed, range_start, range_stop '
+            'FROM _exports WHERE export_id = ?',
+            (export_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError('unknown export_id: %r' % export_id)
+        revision, confirmed, reg_start, reg_stop = row
+        if confirmed:
+            raise ValueError(
+                'export %r is already confirmed; scoped commitments and '
+                'slices are only available while unconfirmed' % export_id
+            )
+        if reg_start is None or reg_stop is None:
+            raise ValueError(
+                'export %r was registered before exact interval recording; '
+                'its ordinary export still works but scoped commitments and '
+                'slices require a new registration' % export_id
+            )
+        # A registration written by older tooling (or directly) may carry
+        # endpoints or captured records outside the new limits.  Ordinary
+        # export rules are unaffected; the scoped capability refuses it.
+        _scope_validate_range(reg_start, reg_stop)
+        return revision, reg_start, reg_stop
+
+    def _scope_iter_items(self, db, export_id):
+        """Yield ``(key, raw_body)`` for one registration in key order.
+
+        Enforces the receiving key/body/count bounds while streaming pages so
+        a non-conforming legacy registration is rejected by the new APIs.
+        """
+        offset = 0
+        count = 0
+        while True:
+            rows = db.execute(
+                'SELECT i.key, b.body FROM _export_items i '
+                'JOIN _export_blobs b ON b.uid = i.uid '
+                'WHERE i.export_id = ? ORDER BY i.key LIMIT ? OFFSET ?',
+                (export_id, _EXPORT_PAGE, offset),
+            ).fetchall()
+            if not rows:
+                break
+            for key, body in rows:
+                count += 1
+                if count > MAX_IMPORT_RECORDS:
+                    raise ValueError(
+                        'export %r covers more than %d keys'
+                        % (export_id, MAX_IMPORT_RECORDS)
+                    )
+                if not isinstance(key, str) or not self._valid_key(key):
+                    raise ValueError(
+                        'export %r contains a key outside the 1..%d UTF-8 '
+                        'byte limit' % (export_id, MAX_IMPORT_KEY_BYTES)
+                    )
+                body = bytes(body)
+                if len(body) > MAX_BODY_BYTES:
+                    raise ValueError(
+                        'export %r contains a body larger than %d bytes'
+                        % (export_id, MAX_BODY_BYTES)
+                    )
+                yield key, body
+            offset += len(rows)
+
+    def export_checkpoint(self, export_id):
+        """Return the trusted-channel commitment tuple for a registration.
+
+        ``(export_id, revision, start, stop, root)`` where ``root`` is the
+        64-character lowercase hex SHA-256 commitment over the export identity,
+        revision, exact captured interval and the ordered captured keys and
+        raw bodies.  The value is derived only from durable registration rows,
+        so rewriting the live catalog or reopening the coordinating instance
+        leaves it unchanged.
+        """
+        self._require_active()
+        if not isinstance(export_id, str) or not export_id:
+            raise ValueError('export_id must be a nonempty string')
+        db = self._connect()
+        try:
+            revision, reg_start, reg_stop = self._scope_read_registration(
+                db, export_id
+            )
+            leaves = [
+                _scope_leaf_digest(key, body)
+                for key, body in self._scope_iter_items(db, export_id)
+            ]
+        finally:
+            db.close()
+        merkle_root, _nodes = _scope_build_tree(leaves)
+        root = _scope_checkpoint_root_hex(
+            export_id, revision, reg_start, reg_stop, merkle_root
+        )
+        return export_id, revision, reg_start, reg_stop, root
+
+    def write_scope_slice(self, export_id, start, stop, destination):
+        """Write one region's catalog-v1 slice and return its proof bytes.
+
+        The file keeps the original ``catalog-v1`` header identity and only
+        the registration records in the half-open ``[start, stop)`` interval.
+        The proof (at most 48 KiB) authenticates the slice's complete ordered
+        key/body set against the registration checkpoint.  Destination
+        atomicity and temporary-file cleanup follow :meth:`write_export`.
+        Writing a slice never records a full-export delivery and never
+        confirms the registration.
+        """
+        self._require_active()
+        _scope_validate_range(start, stop)
+        destination = os.fspath(destination)
+        if not isinstance(destination, str) or not destination:
+            raise ValueError('destination must be a nonempty path string')
+        directory = os.path.dirname(destination) or '.'
+
+        db = self._connect()
+        try:
+            revision, reg_start, reg_stop = self._scope_read_registration(
+                db, export_id
+            )
+            if not (reg_start <= start and stop <= reg_stop):
+                raise ValueError(
+                    'slice interval [%r, %r) is not contained in the '
+                    'registration interval [%r, %r)'
+                    % (start, stop, reg_start, reg_stop)
+                )
+        finally:
+            db.close()
+
+        tmp_name = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix='.scope-slice-', suffix='.tmp', dir=directory
+            )
+            leaves = []
+            slice_count = 0
+            lower_start = None
+            lower_stop = None
+            with os.fdopen(fd, 'wb') as stream:
+                header = json.dumps(
+                    ['catalog-v1', export_id, revision],
+                    ensure_ascii=True,
+                    separators=(',', ':'),
+                ) + '\n'
+                stream.write(header.encode('ascii'))
+
+                db = self._connect()
+                try:
+                    for index, (key, body) in enumerate(
+                        self._scope_iter_items(db, export_id)
+                    ):
+                        if lower_start is None and key >= start:
+                            lower_start = index
+                        if lower_stop is None and key >= stop:
+                            lower_stop = index
+                        leaves.append(_scope_leaf_digest(key, body))
+                        if start <= key < stop:
+                            line = json.dumps(
+                                [
+                                    key,
+                                    base64.standard_b64encode(body).decode(
+                                        'ascii'
+                                    ),
+                                ],
+                                ensure_ascii=True,
+                                separators=(',', ':'),
+                            ) + '\n'
+                            stream.write(line.encode('ascii'))
+                            slice_count += 1
+                finally:
+                    db.close()
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            total = len(leaves)
+            lo = total if lower_start is None else lower_start
+            hi = total if lower_stop is None else lower_stop
+            if not (0 <= lo <= hi <= total) or hi - lo != slice_count:
+                raise ValueError(
+                    'internal scope range index mismatch for %r' % export_id
+                )
+
+            merkle_root, nodes = _scope_build_tree(leaves)
+            checkpoint_root = _scope_checkpoint_root_hex(
+                export_id, revision, reg_start, reg_stop, merkle_root
+            )
+            proof_document = {
+                'fmt': SCOPE_PROOF_FORMAT,
+                'eid': export_id,
+                'rev': revision,
+                'reg': [reg_start, reg_stop],
+                'rng': [start, stop],
+                'n': total,
+                'lo': lo,
+                'hi': hi,
+                'aux': _scope_range_aux(nodes, total, lo, hi),
+            }
+            proof = _scope_encode_proof(proof_document, checkpoint_root)
+            if len(proof) > MAX_SCOPE_PROOF_BYTES:
+                raise ValueError(
+                    'scope proof is %d bytes, limit is %d'
+                    % (len(proof), MAX_SCOPE_PROOF_BYTES)
+                )
+
+            os.replace(tmp_name, destination)
+            tmp_name = None
+        except BaseException:
+            if tmp_name is not None:
+                self._unlink(tmp_name)
+            raise
+        return proof
+
+    # -- receiving side: fenced multi-region ticket ----------------------
+
+    @staticmethod
+    def _validate_scope_ranges(ranges):
+        if isinstance(ranges, (str, bytes)) or not isinstance(
+            ranges, (list, tuple)
+        ):
+            raise ValueError(
+                'ranges must be a list or tuple of 1..%d (start, stop) pairs'
+                % MAX_SCOPE_RANGES
+            )
+        if not 1 <= len(ranges) <= MAX_SCOPE_RANGES:
+            raise ValueError(
+                'ranges must contain between 1 and %d intervals'
+                % MAX_SCOPE_RANGES
+            )
+        normalized = []
+        previous_stop = None
+        for entry in ranges:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError('each range must be a (start, stop) pair')
+            start, stop = entry
+            _scope_validate_range(start, stop)
+            if previous_stop is not None and previous_stop > start:
+                raise ValueError(
+                    'ranges must be in ascending start order and pairwise '
+                    'disjoint; adjacent intervals are allowed'
+                )
+            normalized.append((start, stop))
+            previous_stop = stop
+        return tuple(normalized)
+
+    @staticmethod
+    def _validate_scope_checkpoint(checkpoint):
+        if not isinstance(checkpoint, (list, tuple)) or len(checkpoint) != 5:
+            raise ValueError(
+                'checkpoint must be the 5-tuple '
+                '(export_id, revision, start, stop, root)'
+            )
+        export_id, revision, reg_start, reg_stop, root = checkpoint
+        if (
+            not isinstance(export_id, str)
+            or not 1 <= len(export_id.encode('utf-8'))
+            <= MAX_IMPORT_SOURCE_ID_BYTES
+        ):
+            raise ValueError(
+                'checkpoint export_id must be a string of 1..%d UTF-8 bytes'
+                % MAX_IMPORT_SOURCE_ID_BYTES
+            )
+        if (
+            type(revision) is not int
+            or revision < 0
+            or revision > MAX_IMPORT_REVISION
+        ):
+            raise ValueError(
+                'checkpoint revision must be an integer in [0, 2^63-1]'
+            )
+        _scope_validate_range(reg_start, reg_stop)
+        if not _scope_valid_root(root):
+            raise ValueError(
+                'checkpoint root must be 64 lowercase hex characters'
+            )
+        return (
+            export_id,
+            revision,
+            reg_start,
+            reg_stop,
+            root,
+        )
+
+    def open_scope_import(self, ranges, checkpoint):
+        """Fence the exact authorized regions against the trusted checkpoint.
+
+        The 1..8 ranges must be ascending, pairwise disjoint (adjacency is
+        allowed), use 1..64 UTF-8 byte endpoints, and lie inside the
+        checkpoint's registration interval.  Returns an in-process ticket
+        sharing the single receiving slot with :meth:`open_import`.
+        """
+        self._require_active()
+        normalized_ranges = self._validate_scope_ranges(ranges)
+        cp = self._validate_scope_checkpoint(checkpoint)
+        _cp_eid, _cp_rev, cp_start, cp_stop, _cp_root = cp
+        for start, stop in normalized_ranges:
+            if not (cp_start <= start and stop <= cp_stop):
+                raise ValueError(
+                    'scope range [%r, %r) is outside the checkpoint interval '
+                    '[%r, %r)' % (start, stop, cp_start, cp_stop)
+                )
+        if self._ticket is not None:
+            raise ReadFull('another import ticket is still outstanding')
+
+        db = self._connect(timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            scoped = {}
+            for start, stop in normalized_ranges:
+                range_keys = [
+                    key
+                    for (key,) in db.execute(
+                        'SELECT key FROM objects WHERE key >= ? AND key < ? '
+                        'ORDER BY key',
+                        (start, stop),
+                    ).fetchall()
+                ]
+                for key in range_keys:
+                    if not self._valid_key(key):
+                        raise ValueError(
+                            'range contains a key longer than %d UTF-8 bytes'
+                            % MAX_IMPORT_KEY_BYTES
+                        )
+                # Repair first so the snapshot stores the exact current
+                # incarnation uid for every fenced key.
+                self._repair_current(db, range_keys)
+                for key, uid in db.execute(
+                    'SELECT o.key, v.uid FROM objects o '
+                    'JOIN _versions v ON v.key = o.key AND v.end_rev IS NULL '
+                    'WHERE o.key >= ? AND o.key < ?',
+                    (start, stop),
+                ).fetchall():
+                    scoped[key] = uid
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+        self._ticket_seq += 1
+        ticket = 'import-%d' % self._ticket_seq
+        self._ticket = {
+            'ticket': ticket,
+            'kind': 'scope',
+            'ranges': normalized_ranges,
+            'start': normalized_ranges[0][0],
+            'stop': normalized_ranges[-1][1],
+            'checkpoint': cp,
+            'scoped': scoped,
+            'touched': set(),
+            'verified': False,
+            'attempts': 0,
+            'staging_path': None,
+            'export_id': cp[0],
+            'source_revision': cp[1],
+            'key_count': 0,
+        }
+        return ticket
+
+    def _note_published(self, keys):
+        """Track real local writes only inside the ticket's authorized ranges."""
+        state = self._ticket
+        if state is None:
+            return
+        ranges = state.get('ranges')
+        if ranges is None:
+            super()._note_published(keys)
+            return
+        touched = state['touched']
+        for key in keys:
+            for start, stop in ranges:
+                if start <= key < stop:
+                    touched.add(key)
+                    break
+
+    def _ingest_scope_part(self, source, staging, state, part_range,
+                           record_total, budget_base):
+        """Stream one scope slice into a private attempt staging database.
+
+        Wire limits and line handling match the single-range receiver; the
+        header identity is checked against the trusted checkpoint and an
+        identity mismatch is a :class:`ScopeProofError`.
+        """
+        start, stop = part_range
+        cp_eid, cp_revision, _cp_start, _cp_stop, _cp_root = state[
+            'checkpoint'
+        ]
+        read = getattr(source, 'read', None)
+        if not callable(read):
+            raise ValueError('source must provide a read(n) method')
+
+        received = 0
+        record_count = 0
+        header_seen = False
+        previous_key = None
+        buffer = b''
+        while True:
+            chunk = read(MAX_IMPORT_READ_BYTES // 2)
+            if chunk is None or not isinstance(chunk, bytes):
+                raise ImportFormatError('source.read returned non-bytes data')
+            if not chunk:
+                break
+            received += len(chunk)
+            buffer += chunk
+            while True:
+                newline = buffer.find(b'\n')
+                if newline < 0:
+                    if len(buffer) > MAX_IMPORT_LINE_BYTES:
+                        raise ImportFormatError(
+                            'stream line exceeds %d bytes'
+                            % MAX_IMPORT_LINE_BYTES
+                        )
+                    break
+                line = buffer[:newline + 1]
+                buffer = buffer[newline + 1:]
+                if len(line) > MAX_IMPORT_LINE_BYTES:
+                    raise ImportFormatError(
+                        'stream line exceeds %d bytes'
+                        % MAX_IMPORT_LINE_BYTES
+                    )
+                if not line.isascii():
+                    raise ImportFormatError('stream lines must be ASCII JSON')
+                payload = line[:-1]
+                try:
+                    parsed = json.loads(payload)
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    raise ImportFormatError('invalid JSON line: %s' % error)
+                if not header_seen:
+                    if (
+                        not isinstance(parsed, list)
+                        or len(parsed) != 3
+                        or parsed[0] != 'catalog-v1'
+                        or not isinstance(parsed[1], str)
+                        or type(parsed[2]) is not int
+                    ):
+                        raise ImportFormatError('invalid catalog-v1 header')
+                    if parsed[1] != cp_eid or parsed[2] != cp_revision:
+                        raise ScopeProofError(
+                            'slice header identity (%r, %r) does not match '
+                            'the trusted checkpoint (%r, %r)'
+                            % (parsed[1], parsed[2], cp_eid, cp_revision)
+                        )
+                    header_seen = True
+                    continue
+                if (
+                    not isinstance(parsed, list)
+                    or len(parsed) != 2
+                    or not isinstance(parsed[0], str)
+                    or not isinstance(parsed[1], str)
+                ):
+                    raise ImportFormatError('invalid catalog record line')
+                key, blob = parsed
+                if not self._valid_key(key):
+                    raise ImportFormatError(
+                        'record key must be 1..%d UTF-8 bytes'
+                        % MAX_IMPORT_KEY_BYTES
+                    )
+                if not (start <= key < stop):
+                    raise ImportFormatError(
+                        'record key %r falls outside the slice range %r'
+                        % (key, part_range)
+                    )
+                if previous_key is not None and not key > previous_key:
+                    raise ImportFormatError(
+                        'record keys must be strictly ascending'
+                    )
+                try:
+                    body = base64.b64decode(blob, validate=True)
+                except (binascii.Error, ValueError) as error:
+                    raise ImportFormatError(
+                        'invalid standard base64 body: %s' % error
+                    )
+                if len(body) > MAX_BODY_BYTES:
+                    raise ImportFormatError(
+                        'record body exceeds %d bytes' % MAX_BODY_BYTES
+                    )
+                record_count += 1
+                record_total[0] += 1
+                if record_total[0] > MAX_IMPORT_RECORDS:
+                    raise ImportFormatError(
+                        'all scope segments together carry more than %d '
+                        'records' % MAX_IMPORT_RECORDS
+                    )
+                staging.execute(
+                    'INSERT INTO items(seq, key, body) VALUES(?, ?, ?)',
+                    (record_count, key, body),
+                )
+                previous_key = key
+                if (
+                    self._staging_logical_bytes()
+                    > budget_base + received + _IMPORT_STAGING_HEADROOM
+                ):
+                    raise ImportFormatError(
+                        'staging exceeded the received-byte budget'
+                    )
+        if not header_seen:
+            raise ImportFormatError(
+                'stream ended before the catalog-v1 header'
+            )
+        if buffer:
+            raise ImportFormatError('stream ends without a final newline')
+        return record_count, received
+
+    def _scope_read_leaf_digests(self, path):
+        staging = sqlite3.connect(path, isolation_level=None)
+        try:
+            leaves = []
+            for key, body in staging.execute(
+                'SELECT key, body FROM items ORDER BY seq'
+            ):
+                leaves.append(_scope_leaf_digest(key, bytes(body)))
+            return leaves
+        finally:
+            staging.close()
+
+    def stage_scope_import(self, ticket, parts):
+        """Receive and cryptographically verify the whole segment group.
+
+        ``parts`` is a list/tuple of ``(start, stop, source, proof)`` in
+        arbitrary order; every fenced range must appear exactly once.  All
+        streams are parsed into private staging databases first, then every
+        proof is checked against the ticket's trusted checkpoint.  Only when
+        the entire group verifies is one combined staging database published
+        and the ticket marked verified.  Any failure discards this attempt's
+        staging and leaves the ticket ready to receive the full group again.
+
+        Returns ``(export_id, source_revision, total_keys)``.
+        """
+        self._require_active()
+        state = self._require_ticket(ticket)
+        if state.get('kind') != 'scope':
+            raise ValueError('ticket is not a scope import ticket')
+        if state['verified']:
+            raise ValueError('ticket already verified; open a new scope import')
+        if isinstance(parts, (str, bytes)) or not isinstance(parts, (list, tuple)):
+            raise ValueError(
+                'parts must be a list or tuple of (start, stop, source, proof)'
+            )
+
+        # Phase 1: Python-level argument shape.  These are caller/programming
+        # errors, matching the rest of the receiver API.
+        shaped = []
+        for part in parts:
+            if not isinstance(part, (list, tuple)) or len(part) != 4:
+                raise ValueError(
+                    'each part must be a (start, stop, source, proof) tuple'
+                )
+            start, stop, source, proof = part
+            _scope_validate_range(start, stop)
+            read = getattr(source, 'read', None)
+            if not callable(read):
+                raise ValueError('source must provide a read(n) method')
+            if not isinstance(proof, bytes):
+                raise ValueError('proof must be bytes')
+            shaped.append((start, stop, source, proof))
+
+        # Phase 2: exact range combination fixed by the ticket.  Semantic
+        # mismatches against the trusted fencing are ScopeProofError.
+        ranges = state['ranges']
+        range_set = set(ranges)
+        by_range = {}
+        for start, stop, source, proof in shaped:
+            part_range = (start, stop)
+            if part_range not in range_set:
+                raise ScopeProofError(
+                    'part range %r is not one of the fenced ranges %r'
+                    % (part_range, ranges)
+                )
+            if part_range in by_range:
+                raise ScopeProofError(
+                    'duplicate slice for fenced range %r' % (part_range,)
+                )
+            if len(proof) > MAX_SCOPE_PROOF_BYTES:
+                raise ScopeProofError(
+                    'proof for range %r exceeds the %d-byte limit'
+                    % (part_range, MAX_SCOPE_PROOF_BYTES)
+                )
+            by_range[part_range] = (source, proof)
+        missing = [rng for rng in ranges if rng not in by_range]
+        if missing or len(by_range) != len(ranges):
+            raise ScopeProofError(
+                'every fenced range needs exactly one slice; missing %r'
+                % (missing,)
+            )
+
+        attempt_paths = []
+        part_artifacts = []
+        record_total = [0]
+        group_received = 0
+        succeeded = False
+        try:
+            # Phase 3: structurally read every slice into its own attempt DB.
+            for part_range in ranges:
+                source, _proof = by_range[part_range]
+                staging, attempt_path = self._open_staging_db(state)
+                attempt_paths.append(attempt_path)
+                try:
+                    count, received = self._ingest_scope_part(
+                        source,
+                        staging,
+                        state,
+                        part_range,
+                        record_total,
+                        group_received,
+                    )
+                finally:
+                    staging.close()
+                group_received += received
+                part_artifacts.append(
+                    (part_range, attempt_path, count, _proof)
+                )
+
+            # Phase 4: exhaustiveness and body integrity under the checkpoint.
+            for part_range, attempt_path, count, proof in part_artifacts:
+                leaves = self._scope_read_leaf_digests(attempt_path)
+                if len(leaves) != count:
+                    raise ScopeProofError(
+                        'staged record count for %r changed during verification'
+                        % (part_range,)
+                    )
+                _scope_verify_proof(
+                    proof,
+                    checkpoint=state['checkpoint'],
+                    part_range=part_range,
+                    leaves=leaves,
+                )
+
+            # Phase 5: combine the verified slices into the single staging DB
+            # that the inherited install_import attaches as ``imp``.  Rows are
+            # copied inside SQLite so bodies never pass through Python.
+            combined_staging, combined_attempt = self._open_staging_db(state)
+            attempt_paths.append(combined_attempt)
+            try:
+                seq_offset = 0
+                for part_range, attempt_path, count, _proof in part_artifacts:
+                    combined_staging.execute(
+                        'ATTACH DATABASE ? AS partdb', (attempt_path,)
+                    )
+                    try:
+                        combined_staging.execute(
+                            'INSERT INTO items(seq, key, body) '
+                            'SELECT ? + seq, key, body FROM partdb.items '
+                            'ORDER BY seq',
+                            (seq_offset,),
+                        )
+                    finally:
+                        combined_staging.execute('DETACH DATABASE partdb')
+                    seq_offset += count
+            finally:
+                combined_staging.close()
+
+            final_path = self._staging_path(
+                '.import-%s.sqlite' % state['ticket']
+            )
+            os.replace(combined_attempt, final_path)
+            for _part_range, attempt_path, _count, _proof in part_artifacts:
+                self._unlink(attempt_path)
+            attempt_paths = []
+
+            state['staging_path'] = final_path
+            state['verified'] = True
+            state['export_id'] = state['checkpoint'][0]
+            state['source_revision'] = state['checkpoint'][1]
+            state['key_count'] = record_total[0]
+            succeeded = True
+            return (
+                state['export_id'],
+                state['source_revision'],
+                record_total[0],
+            )
+        finally:
+            if not succeeded:
+                # A failed group leaves no staging behind; the same ticket can
+                # receive a fresh complete group.
+                for path in attempt_paths:
+                    self._unlink(path)
+                for _part_range, attempt_path, _count, _proof in part_artifacts:
+                    self._unlink(attempt_path)
+

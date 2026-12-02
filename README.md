@@ -13,6 +13,7 @@ python3 -m venv .venv
 .venv/bin/python demo.py
 .venv/bin/python demo_rollout.py
 .venv/bin/python demo_handoff.py
+.venv/bin/python demo_scope.py
 ```
 
 ```text
@@ -331,6 +332,213 @@ asyncio.run(main())
 On success, or when the reader is closed, the ticket is released and every
 staging artifact for it is removed; the target's own SQLite and WAL files
 never count toward staging.
+
+
+## 多段独立验证交接：`ScopedCatalogReader`
+
+`ScopedCatalogReader(path, max_keys=..., retained_limit=..., export_limit=..., staging_dir=...)`
+的构造参数与全部既有接口沿用 `RollingCatalogReader`（组读、发布、导出、单区间
+接收装入、滚动发布保护都在），在此之上支持把**同一个源登记**中的若干个互不相交
+键区，分别由中转站按需转交，并在接收站用一份很小的可信承诺逐段独立验真。
+
+### 哪些数据走可信渠道，哪些可以交给中转站
+
+| 数据 | 渠道 | 内容与边界 |
+| --- | --- | --- |
+| `checkpoint = (export_id, revision, start, stop, root)` | **可信渠道**，由调用方负责认定；程序不做签名、不做网络传输 | `root` 是 64 位小写十六进制 SHA-256，绑定导出身份、代次、登记时的确切半开区间，以及该区间内按键升序排列的键和原始正文字节；区间无键或整段为空也绑定声明的区间 |
+| 每段的 `catalog-v1` 切片文件 | **中转站**（可能漏行、换正文、送来另一段的真文件） | 沿用原 `catalog-v1` 格式和原登记头部身份，只含该 `[start, stop)` 内登记时的完整记录 |
+| 每段的 `proof`（`bytes`，≤ 48 KiB） | **中转站** | 实现为有序记录 Merkle 区间证明加绑定 `root` 的密钥标签；只含叶摘要与 O(log n) 个区间前沿摘要，**不含段外正文** |
+
+源站侧：
+
+```python
+from batch_read import ScopedCatalogReader
+
+source = ScopedCatalogReader(
+    source_db, max_keys=4, retained_limit=8 * 1024 * 1024,
+    export_limit=256 * 1024 * 1024, staging_dir=source_staging,
+)
+# 新接口的半开区间端点为 1..64 UTF-8 字节、按 Python 字符串序比较、start < stop。
+export_id, revision = source.begin_export('app/', 'db0')  # 语义/计费/返回不变
+checkpoint = source.export_checkpoint(export_id)          # 单独走可信渠道
+app_proof = source.write_scope_slice(
+    export_id, 'app/', 'app0', app_path)                # 返回 ≤48 KiB 的 proof
+db_proof = source.write_scope_slice(
+    export_id, 'db/', 'db0', db_path)
+```
+
+承诺只从登记时冻结的 `_export_items/_export_blobs` 与持久化区间推导，所以源站
+改写目录、关闭并重开协调实例后，同一登记的 `checkpoint`（含 `root`）保持不变。
+切片写出是“失败保全”的原子临时文件替换（同 `write_export`），但**不**记录整份
+导出交付、**不**改变 `last_digest`、**不**确认登记；不能用切片摘要确认整份导出。
+已确认、已释放或未知登记调用 `export_checkpoint`/`write_scope_slice` 抛
+`ValueError`；旧库中未记录确切区间的登记仍可正常 `write_export`/`confirm_export`/
+`drop_export`，只有新承诺/切片接口抛 `ValueError`；新能力遇到超过 256 UTF-8 字节
+的键、超过 64 KiB 的正文或超过 4,096 个键的旧登记同样抛 `ValueError`，普通导出
+规则照旧。切片区间必须包含在登记区间内。
+
+接收站侧一次固定全部授权区间：
+
+```python
+target = ScopedCatalogReader(
+    target_db, max_keys=4, retained_limit=8 * 1024 * 1024,
+    export_limit=256 * 1024 * 1024, staging_dir=target_staging,
+)
+# 1..8 个按起点升序、两两不相交的区间（允许相邻），全部落在 checkpoint 区间内。
+ticket = target.open_scope_import(
+    [('app/', 'app0'), ('db/', 'db0')], checkpoint)   # 与 open_import 共用一个接收位
+```
+
+`stage_scope_import(ticket, parts)` 接受列表或元组，元素为
+`(start, stop, source, proof)`，各段可乱序；每个已圈定区间恰需一个切片，所有段
+合计至多 4,096 条记录。`source` 由调用方关闭，只需支持有界 `read(n)`、短读和
+一次性输入。先完成结构与线格式校验，再逐段核对确切范围与可信承诺下的穷尽性，
+全部通过才把票据标为已验真，返回 `(export_id, source_revision, total_keys)`。
+
+异常分工：
+
+- 线格式问题（坏 JSON、坏 base64、超长行/键/正文、乱序、超 4,096 条）抛
+  `ImportFormatError`；`source.read` 的 I/O 错误原样传递。
+- 有效登记下的错误区间组合、身份不符、缺段/缺记录、删行、替换正文、证明或
+  `root` 不成立，抛模块公开的 `ScopeProofError`。
+- 参数/调用阶段错误抛 `ValueError`；接收位被占满抛 `ReadFull`。
+- 任一段失败，本次整组暂存全部清掉，原票据可重新接收整组流；未完成整组验真前
+  `install_import` 拒绝该票据。
+
+验真后**沿用原 `install_import(ticket)`**：多个区间的实际变动在一个 SQLite 事务
+里提交、目标代次至多增加一次；无实际变动不增代次。只有经证明覆盖的区间内，源
+遗漏的键才可按原接收规则移除（例如精确验证为空的 `db/` 段可以删除目标旧
+`db/old`）；两个区间之间的键（如 `cache/keep`）即使出现在源登记中也不进入决定、
+不被修改。圈定后发生过实际改写的键（包括改写又恢复原字节）继续由本地负责，报
+`kept_local`。旧组视图、目标旧导出、容量/保留额度、滚动发布保护与事务失败规则
+全部不变；安装写失败后已验真票据可原样重试。
+
+### 两类失败分别怎样继续
+
+1. **验真/接收失败**（`ScopeProofError`、`ImportFormatError` 或源 I/O 错误）：
+   票据尚未验真、暂存已清理。让源站/中转站重新提供**整组**切片与证明，用同一
+   张票据再次调用 `stage_scope_import`；不要只重发失败的一段，也不要凭中转站
+   声称“这段已传完”删除本地键。
+2. **装入写失败**（`RetentionFull`、`ImportCapacity`、`RolloutProtected` 或
+   SQLite 触发器/锁错误）：验真结果与合并暂存仍在，事务已回滚、目录和代次
+   原样。排除条件后用**同一张票据、不重新接收**再次调用 `install_import`。
+
+`demo_scope.py` 是可直接运行的完整例子，包含删行与窄段冒充两次 `ScopeProofError`、
+原票据重新收真段、触发器导致装入回滚、同票据重试成功以及旧组/间隙键核对：
+
+```sh
+python3 demo_scope.py
+python3 -m unittest test_scope_acceptance test_scope_contract -v
+```
+
+一次实际运行的关键输出（节选）：
+
+```text
+[可信渠道] checkpoint = ('export-1', 1, 'app/', 'db0') root=80a4ff0917493eba...
+[中转站] app 切片 126 B + 证明 275 B；db 切片 62 B + 证明 419 B；窄段证明 349 B（上限 48 KiB）
+[验真失败1] 删行被拒: proof leaf span [0,3) does not match 2 received records
+[验真失败2] 窄段冒充被拒: proof range ['app/o', 'app0'] does not match the requested segment ('app/', 'app0')
+[接收站] 两次验真失败后目标代次仍为 1，票据仍可重新接收整组
+[接收站] 整组验真通过: export=export-1 revision=1 keys=4
+[装入写失败] 触发器回滚: IntegrityError: injected demo install failure
+[接收站] 装入写失败后代次仍为 1，已验真票据原样保留，不重新接收即可重试
+[接收站] 同票据重试成功: 新代次=2（两段一次提交，仅 +1）
+[接收站] 键决定: (('app/aaa', 'installed'), ('app/need', 'installed'), ('app/stale', 'removed'), ('app/zzz', 'installed'), ('db/new', 'installed'), ('db/old', 'removed'))
+[接收站] app/need=b'app-need-source'（源正文）；app/stale 存在=False；db/old 存在=False；cache/keep=b'cache-keep-LOCAL'（区间间隙原样保留）
+```
+
+下面是一个最小可运行例子（与 `demo_scope.py` 同源，仅保留主干）：
+
+```python
+import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from batch_read import ScopeProofError, ScopedCatalogReader
+
+
+class ByteSource:
+    def __init__(self, data):
+        self._data, self._pos = data, 0
+
+    def read(self, n):  # 允许短读与一次性输入
+        if self._pos >= len(self._data):
+            return b''
+        out = self._data[self._pos:self._pos + min(n, 4096, len(self._data) - self._pos)]
+        self._pos += len(out)
+        return out
+
+
+async def main():
+    with TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / 'src-staging').mkdir()
+        (d / 'dst-staging').mkdir()
+
+        source = ScopedCatalogReader(
+            d / 'source.sqlite', max_keys=4, retained_limit=1 << 20,
+            export_limit=1 << 20, staging_dir=d / 'src-staging')
+        source.publish({
+            'app/need': b'source-need', 'app/ok': b'source-ok',
+            'cache/keep': b'gap', 'db/old': b'source-db',
+        })
+        export_id, revision = source.begin_export('app/', 'db0')
+
+        # 可信渠道：调用方单独认定这份承诺。
+        checkpoint = source.export_checkpoint(export_id)
+
+        # 中转站：只有段文件与证明。
+        app_path, db_path = d / 'app.slice', d / 'db.slice'
+        app_proof = source.write_scope_slice(export_id, 'app/', 'app0', app_path)
+        db_proof = source.write_scope_slice(export_id, 'db/', 'db0', db_path)
+
+        target = ScopedCatalogReader(
+            d / 'target.sqlite', max_keys=4, retained_limit=1 << 20,
+            export_limit=1 << 20, staging_dir=d / 'dst-staging')
+        target.publish({'app/need': b'target-old', 'cache/keep': b'local-gap'})
+
+        ticket = target.open_scope_import(
+            [('app/', 'app0'), ('db/', 'db0')], checkpoint)
+
+        # 中转站删掉 app/need 一行却保留原证明 -> ScopeProofError。
+        kept = []
+        for line in app_path.read_bytes().splitlines(keepends=True):
+            parsed = json.loads(line[:-1])
+            if isinstance(parsed, list) and len(parsed) == 2 and parsed[0] == 'app/need':
+                continue
+            kept.append(line)
+        try:
+            target.stage_scope_import(ticket, [
+                ('app/', 'app0', ByteSource(b''.join(kept)), app_proof),
+                ('db/', 'db0', ByteSource(db_path.read_bytes()), db_proof),
+            ])
+        except ScopeProofError as error:
+            print('proof rejected:', error)
+            # 继续方式 1：同一票据重新接收整组真实切片。
+
+        info = target.stage_scope_import(ticket, [
+            ('app/', 'app0', ByteSource(app_path.read_bytes()), app_proof),
+            ('db/', 'db0', ByteSource(db_path.read_bytes()), db_proof),
+        ])
+        print('verified group:', info)
+
+        # 继续方式 2：若 install 因写失败回滚，票据已验真，直接重试本调用。
+        new_rev, decisions = target.install_import(ticket)
+        print('installed revision:', new_rev, decisions)
+        source.close()
+        target.close()
+
+
+asyncio.run(main())
+```
+
+```text
+proof rejected: proof leaf span [0,2) does not match 1 received records
+verified group: ('export-1', 1, 3)
+installed revision: 2
+decisions: (('app/need', 'installed'), ('app/ok', 'installed'), ('db/old', 'installed'))
+```
 
 
 ## Rolling a batch of configs through maintenance windows
